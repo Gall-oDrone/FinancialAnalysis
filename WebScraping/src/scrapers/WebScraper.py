@@ -67,6 +67,13 @@ try:
         find_element_with_fallbacks_or_save_dom,
     )
     from WebScraping.src.selectors import UL_STREAM_ITEMS_BY_CLASS, UL_STREAM_ITEMS_yf_ydpc1, UL_STREAM_ITEMS_yf_9xydx9
+    from WebScraping.src.utils.history_table import (
+        HISTORY_COLUMNS,
+        history_url,
+        parse_history_rows,
+        to_yahoo_symbol,
+        wait_for_history_rows,
+    )
 except ImportError:
     from ..selectors.stock_collector_selectors import (
         YahooFinanceStockSelectors,
@@ -75,6 +82,16 @@ except ImportError:
         find_element_with_fallbacks_or_save_dom,
     )
     from ..selectors import UL_STREAM_ITEMS_BY_CLASS, UL_STREAM_ITEMS_yf_ydpc1, UL_STREAM_ITEMS_yf_9xydx9
+    from ..utils.history_table import (
+        HISTORY_COLUMNS,
+        history_url,
+        parse_history_rows,
+        to_yahoo_symbol,
+        wait_for_history_rows,
+    )
+
+# Number of most-recent daily rows stored per ticker on each run (the table has up to a year).
+HISTORY_ROWS_PER_BOOK = int(os.getenv("HISTORY_ROWS_PER_BOOK", "8"))
 
 
 class Scrapper:
@@ -903,12 +920,14 @@ class StocksScrapper(Scrapper):
         print("financial header or historical data tab does not exist")
         return False
 
-    def check_html_el_exist(self, xpath):
-        wait = WebDriverWait(self.driver, 3.0)
+    def check_html_el_exist(self, xpath, timeout=3.0):
+        # WebDriverWait raises TimeoutException (not NoSuchElementException) when nothing
+        # matches; catching the wrong type let the error escape to the caller every time.
+        wait = WebDriverWait(self.driver, timeout)
         try:
             wait.until(EC.presence_of_element_located((By.XPATH, xpath)))
             return True
-        except NoSuchElementException:
+        except (TimeoutException, NoSuchElementException):
             print("Element does not exist")
             return False
 
@@ -1021,13 +1040,70 @@ class StocksScrapper(Scrapper):
             print("Historical prices table not found with any selector")
         print("Task finished")
         
+    def load_history_page(self, target_url, timeout=30):
+        """Navigate to the history page. A page-load timeout is not fatal with the eager
+        strategy: stop the pending loads and work with whatever the DOM has."""
+        self.driver.set_page_load_timeout(timeout)
+        try:
+            self.driver.get(target_url)
+            return True
+        except TimeoutException:
+            print(f"page load exceeded {timeout}s; stopping pending loads and continuing")
+            try:
+                self.driver.execute_script("window.stop()")
+            except Exception:
+                pass
+            return False
+
+    def scrape_book(self, book, reference, header, max_rows=HISTORY_ROWS_PER_BOOK, show_row_data=True):
+        """Scrape the latest ``max_rows`` daily rows for one Bitso book.
+
+        Returns one of: ``"stored"``, ``"no_match"`` (Yahoo lookup redirect / 404),
+        ``"no_table"`` (layout changed; DOM saved for analysis) or ``"no_data"``
+        (table present but no price rows, e.g. a delisted token).
+        """
+        symbol = to_yahoo_symbol(book)
+        target_url = history_url(book)
+        print(f"Book: {book} -> {symbol}\n{target_url}")
+        self.load_history_page(target_url)
+
+        if self.nomatchresult(symbol):
+            return "no_match"
+
+        # Single bounded poll: Yahoo ships a one-row placeholder server-side and fills the
+        # real rows client-side, so wait for a hydrated price row (>= 7 cells), not just a <tr>.
+        snapshot = wait_for_history_rows(self.driver, max_rows=max_rows, timeout=TABLE_RENDER_TIMEOUT)
+        if snapshot is None:
+            _, saved_dom_path = find_element_with_fallbacks_or_save_dom(
+                self.driver,
+                YahooFinanceStockSelectors.get_table_body_selectors(),
+                url=target_url,
+                data_folder="data",
+            )
+            print("Table body not found with any selector"
+                  + (f"; DOM saved to {saved_dom_path} for analysis" if saved_dom_path else ""))
+            return "no_table"
+
+        parsed_rows = parse_history_rows(snapshot["rows"], limit=max_rows)
+        if not parsed_rows:
+            print(f"no price rows for {symbol} (table has {snapshot['total']} row(s): {snapshot['rows'][:1]})")
+            return "no_data"
+
+        print(f"Scraping raw stock prices data task started ({len(parsed_rows)} of {snapshot['total']} rows)")
+        for row in parsed_rows:
+            row_data = [reference, book, *row]
+            try:
+                if show_row_data:
+                    print("row: ", row_data)
+                self.db_conn.save_to_postgres(row_data, header)
+            except Exception as e:
+                print(f"error while saving to postgres: {e}")
+        print("Scraping raw stock prices data task finished")
+        return "stored"
+
     def startScrapping(self):
         REFERENCE = 'https://finance.yahoo.com'
-        Header = ["reference", "book", "date", "open", "high", "low", "close", "adj_close", "volume"]
-        n = len(Header)
-        Debug = False
-        time_period = '1d'
-        frequency = 'daily'
+        Header = ["reference", "book", *HISTORY_COLUMNS]
         show_row_data = True
         from_book = ''
         avb_books = self.get_available_books()
@@ -1036,97 +1112,31 @@ class StocksScrapper(Scrapper):
         if (len(from_book) > 0):
             usd_books = self.from_book(from_book, usd_books)
 
+        summary = {"stored": [], "no_match": [], "no_table": [], "no_data": [], "error": []}
+        run_started = time.monotonic()
         try:
-            WebDriverWait(self.driver,5).until(EC.presence_of_element_located((By.TAG_NAME, "body")))
-            try:
-                for book in usd_books:
-                    print(f'Book: {book}')
-                    target_url = f"https://finance.yahoo.com/quote/{book.upper()}/history" # f"https://finance.yahoo.com/quote/{book.upper()}/history?p={book.upper()}"
-                    print(target_url)
-                    self.driver.get(target_url)
-
-                    if(self.nomatchresult(book)):
-                        print("skipping to next ticket")
-                        # save_unavailable_book(book)
-                        print("====================================================================")
-                        continue
-
-                    # self.select_historical(time_period, frequency)
-                    # time.sleep(3)
-                    #self.isAtBottom()
-
-                    # The table is rendered client-side after DOMContentLoaded (pageLoadStrategy=eager),
-                    # so give it a bounded moment to appear before trying the selectors.
-                    try:
-                        WebDriverWait(self.driver, TABLE_RENDER_TIMEOUT).until(
-                            EC.presence_of_element_located((By.XPATH, "//table//tbody//tr"))
-                        )
-                    except TimeoutException:
-                        pass
-
-                    table, saved_dom_path = find_element_with_fallbacks_or_save_dom(
-                        self.driver,
-                        YahooFinanceStockSelectors.get_table_body_selectors(),
-                        url=target_url,
-                        data_folder="data",
-                    )
-                    if table is None:
-                        if saved_dom_path:
-                            print(f"Table body not found; DOM saved to {saved_dom_path} for analysis")
-                        else:
-                            print("Table body not found with any selector")
-                        print("====================================================================")
-                        continue
-                    # Get all rows of the table
-                    rows = table.find_elements(By.TAG_NAME, "tr")
-
-                    # Create an empty list to store the table data
-                    #table_data = []
-                    #df_book = pd.DataFrame(table_data, columns=Header)
-                    # Iterate through each row
-                    print("Scraping raw stock prices data task started")
-                    for idx, row in enumerate(rows):
-                        if time_period == '1d' and idx > 7:
-                            break
-                        # Get all columns (cells) of the row
-                        columns = row.find_elements(By.TAG_NAME, "td")
-                        row_data = []
-                        row_data = [column.text for column in columns if column.text != '-']
-                        if(len(row_data) != 7):
-                            print("skipping to next row")
-                            continue
-                        row_data = self.parse_row_data(row_data)
-                        row_data.insert(0, book)
-                        row_data.insert(0, REFERENCE)
-                        try:
-                            if (show_row_data):
-                                print("test: ", row_data)
-                            self.db_conn.save_to_postgres(row_data, Header)
-                        except Exception as e:
-                            print(f"error while saving to postgres: {e}")
-                        #df_book = pd.concat([df_book, pd.DataFrame([row_data], columns=Header)], ignore_index=True)
-                    #df = pd.concat([df, df_book], ignore_index=True)
-                    #num_rows, num_columns = df.shape
-                    #last_five_rows = df.tail(3)
-                    print("Scraping raw stock prices data task finished")
-                    print("====================================================================")
-                print("**All book data was scraped**")
-            except NoSuchElementException as nse:
-                print(nse)
-                print("-----")
-                print(str(nse))
-                print("-----")
-                print(nse.args)
-                print("=====")
-        except TimeoutException as toe:
-            print(toe)
-            print("-----")
-            print(str(toe))
-            print("-----")
-            print(toe.args)
+            for book in usd_books:
+                started = time.monotonic()
+                # One misbehaving ticker must never abort the remaining ones.
+                try:
+                    outcome = self.scrape_book(book, REFERENCE, Header, show_row_data=show_row_data)
+                except Exception as e:  # noqa: BLE001 - log and move on to the next book
+                    outcome = "error"
+                    print(f"error while scraping {book}: {type(e).__name__}: {str(e).splitlines()[0] if str(e).strip() else ''}")
+                summary[outcome].append(book)
+                print(f"[{outcome}] {book} in {time.monotonic() - started:.1f}s")
+                print("====================================================================")
+            print("**All book data was scraped**")
         finally:
+            elapsed = time.monotonic() - run_started
+            print(f"Run summary ({elapsed/60:.1f} min, {len(usd_books)} books):")
+            for key, books in summary.items():
+                if books:
+                    print(f"  {key:9s} {len(books):3d}  {books}")
             if(self.debugDB):
                 self.db_conn.delete_table("historical")
             self.db_conn.close_connection()
         if (self.keepBrowserOpen == False):
-            self.driver.close()
+            # quit() (not close()) also stops chromedriver, otherwise headless Chrome
+            # processes accumulate in long-lived containers.
+            self.quit_driver()
