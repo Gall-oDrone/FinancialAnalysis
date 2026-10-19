@@ -58,6 +58,20 @@ class TestSymbolMapping:
         assert to_yahoo_symbol("eur-usd") == "EURUSD=X"
         assert to_yahoo_symbol("eur_usd") == "EURUSD=X"
 
+    @pytest.mark.parametrize("book, symbol", [
+        ("uni-usd", "UNI7083-USD"),
+        ("pepe-usd", "PEPE24478-USD"),
+        ("hype-usd", "HYPE32196-USD"),
+        ("neiro-usd", "NEIRO32521-USD"),
+    ])
+    def test_disambiguated_crypto_ids(self, book, symbol):
+        assert to_yahoo_symbol(book) == symbol
+        assert history_url(book) == f"https://finance.yahoo.com/quote/{symbol}/history/"
+
+    def test_usdt_pairs_are_not_remapped(self):
+        """Yahoo has no USDT-quoted pairs; they must stay naive so they show up as no_match."""
+        assert to_yahoo_symbol("btc-usdt") == "BTC-USDT"
+
     def test_history_url_encodes_symbol(self):
         assert history_url("btc-usd") == "https://finance.yahoo.com/quote/BTC-USD/history/"
         assert history_url("eur-usd") == "https://finance.yahoo.com/quote/EURUSD%3DX/history/"
@@ -127,6 +141,14 @@ class TestRowParsing:
         cells = list(BTC_ROW)
         cells[0] = "n/a"
         assert parse_history_row(cells) is None
+
+    def test_all_zero_prices_are_rejected(self):
+        """Yahoo renders <= 5 decimals: sub-$0.00001 tokens (PEPE) show 0.00000 everywhere."""
+        pepe = ["Oct 19, 2026", "0.00000", "0.00000", "0.00000", "0.00000", "0.00000", "188,529,744"]
+        assert parse_history_row(pepe) is None
+        # but a legitimately tiny, non-zero price is kept
+        neiro = ["Oct 19, 2026", "0.000071", "0.000072", "0.000071", "0.000071", "0.000071", "5,040,010"]
+        assert parse_history_row(neiro)[4] == pytest.approx(0.000071)
 
     def test_parse_history_rows_filters_and_limits(self):
         rows = [PLACEHOLDER_ROW, BTC_ROW, DIVIDEND_ROW, FX_ROW, BTC_ROW]

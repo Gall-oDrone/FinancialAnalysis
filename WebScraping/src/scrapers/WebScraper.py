@@ -92,6 +92,9 @@ except ImportError:
 
 # Number of most-recent daily rows stored per ticker on each run (the table has up to a year).
 HISTORY_ROWS_PER_BOOK = int(os.getenv("HISTORY_ROWS_PER_BOOK", "8"))
+# Yahoo occasionally serves an error/interstitial page without the table; retry once after a pause.
+HISTORY_MAX_ATTEMPTS = int(os.getenv("HISTORY_MAX_ATTEMPTS", "2"))
+HISTORY_RETRY_DELAY = float(os.getenv("HISTORY_RETRY_DELAY", "3"))
 
 
 class Scrapper:
@@ -1055,12 +1058,12 @@ class StocksScrapper(Scrapper):
                 pass
             return False
 
-    def scrape_book(self, book, reference, header, max_rows=HISTORY_ROWS_PER_BOOK, show_row_data=True):
-        """Scrape the latest ``max_rows`` daily rows for one Bitso book.
+    def scrape_book_once(self, book, reference, header, max_rows=HISTORY_ROWS_PER_BOOK, show_row_data=True):
+        """One attempt at scraping the latest ``max_rows`` daily rows for one Bitso book.
 
         Returns one of: ``"stored"``, ``"no_match"`` (Yahoo lookup redirect / 404),
-        ``"no_table"`` (layout changed; DOM saved for analysis) or ``"no_data"``
-        (table present but no price rows, e.g. a delisted token).
+        ``"no_table"`` (layout changed or transient error page; DOM saved for analysis) or
+        ``"no_data"`` (table present but no usable price rows, e.g. a delisted token).
         """
         symbol = to_yahoo_symbol(book)
         target_url = history_url(book)
@@ -1080,7 +1083,11 @@ class StocksScrapper(Scrapper):
                 url=target_url,
                 data_folder="data",
             )
-            print("Table body not found with any selector"
+            try:
+                diag = f"title={self.driver.title!r} url={self.driver.current_url}"
+            except Exception:
+                diag = "(no diagnostics available)"
+            print(f"Table body not found with any selector ({diag})"
                   + (f"; DOM saved to {saved_dom_path} for analysis" if saved_dom_path else ""))
             return "no_table"
 
@@ -1100,6 +1107,18 @@ class StocksScrapper(Scrapper):
                 print(f"error while saving to postgres: {e}")
         print("Scraping raw stock prices data task finished")
         return "stored"
+
+    def scrape_book(self, book, reference, header, max_rows=HISTORY_ROWS_PER_BOOK, show_row_data=True,
+                    max_attempts=HISTORY_MAX_ATTEMPTS, retry_delay=HISTORY_RETRY_DELAY):
+        """``scrape_book_once`` with a bounded retry on ``"no_table"`` (transient Yahoo error pages)."""
+        outcome = "no_table"
+        for attempt in range(1, max_attempts + 1):
+            outcome = self.scrape_book_once(book, reference, header, max_rows=max_rows, show_row_data=show_row_data)
+            if outcome != "no_table" or attempt == max_attempts:
+                break
+            print(f"retrying {book} in {retry_delay:g}s (attempt {attempt + 1}/{max_attempts})")
+            time.sleep(retry_delay)
+        return outcome
 
     def startScrapping(self):
         REFERENCE = 'https://finance.yahoo.com'

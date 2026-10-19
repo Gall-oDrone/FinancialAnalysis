@@ -47,6 +47,14 @@ BOOK_TO_YAHOO_SYMBOL: Dict[str, str] = {
     # Bitso's eur_usd is the EUR/USD fiat pair. Yahoo's "EUR-USD" is a defunct "EUR Coin"
     # token with flat placeholder prices; the real forex quote lives at EURUSD=X.
     "eur-usd": "EURUSD=X",
+    # Yahoo disambiguates clashing crypto tickers with a numeric CoinMarketCap-style id;
+    # the plain "<TICKER>-USD" form redirects to /lookup (no data). Verified 2026-10.
+    "uni-usd": "UNI7083-USD",       # Uniswap
+    "pepe-usd": "PEPE24478-USD",    # Pepe (prices render as 0.00000 -> rows rejected, see parse_history_row)
+    "hype-usd": "HYPE32196-USD",    # Hyperliquid
+    "neiro-usd": "NEIRO32521-USD",  # Neiro (ETH)
+    # Note: Yahoo has no USDT/USDS-quoted pairs (btc-usdt, eth-usdt, sol-usdt, xrp-usdt,
+    # btc-usds, usd-usdt) -> they are reported as no_match on purpose.
 }
 
 YAHOO_HISTORY_URL = "https://finance.yahoo.com/quote/{symbol}/history/"
@@ -189,7 +197,9 @@ def parse_history_row(cells: List[str]) -> Optional[List[Any]]:
     Returns ``[date, open, high, low, close, adj_close, volume]``. ``adj_close`` and
     ``volume`` may be ``None`` (stored as SQL NULL); ``open``/``high``/``low``/``close``
     are required. Dividend, split and placeholder rows (different cell count or an
-    unparseable date) yield ``None``.
+    unparseable date) yield ``None``, as do rows whose four prices are all ``0`` --
+    Yahoo renders at most 5 decimals, so sub-$0.00001 tokens (e.g. PEPE) show ``0.00000``
+    and storing that would be worse than storing nothing.
     """
     if not cells or len(cells) != PRICE_ROW_CELL_COUNT:
         return None
@@ -200,6 +210,8 @@ def parse_history_row(cells: List[str]) -> Optional[List[Any]]:
     except (ValueError, TypeError):
         return None
     if None in (open_, high, low, close):
+        return None
+    if open_ == high == low == close == 0:
         return None
     return [date, open_, high, low, close, adj_close, volume]
 
