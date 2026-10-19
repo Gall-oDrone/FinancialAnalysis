@@ -7,7 +7,13 @@ from dotenv import load_dotenv, dotenv_values
 from storage.postgres.news_dataframe import normalize_datetime_to_iso_z 
 
 # loading variables from .env file
-load_dotenv() 
+try:
+    load_dotenv()
+except PermissionError as e:
+    # .env exists but is not readable (e.g. a 600-mode host file bind-mounted into a
+    # container running as a different uid). The vars are usually already injected via
+    # the environment (docker --env-from-file), so warn instead of failing the import.
+    print(f"Warning: could not read .env ({e}); using existing environment variables.")
 
 class PgConn:
     # Class variables for database connection parameters

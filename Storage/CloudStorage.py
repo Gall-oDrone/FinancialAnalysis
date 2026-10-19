@@ -63,7 +63,12 @@ def build_s3_datetime_partition_prefix(
 def _load_aws_env() -> None:
     for path in (Path("/app/.env"), Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"):
         if path.is_file():
-            load_dotenv(path, override=False)
+            try:
+                load_dotenv(path, override=False)
+            except PermissionError:
+                # e.g. 600-mode host .env bind-mounted into a container running as another uid;
+                # rely on vars already present in the environment.
+                continue
 
 
 def _boto3_session():

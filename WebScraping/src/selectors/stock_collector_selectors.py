@@ -49,7 +49,11 @@ class YahooFinanceStockSelectors:
     ]
 
     # --- Historical prices table (full table element) ---
+    # Current layout (2025/26): div[data-testid="history-table"] > div.table-container > table.table
+    # (no <article> ancestor any more). The header-based selector is layout-agnostic.
     STOCKS_HTML_TABLE = [
+        "//div[@data-testid='history-table']//table[.//tbody]",
+        "//table[.//th[normalize-space()='Date'] and .//th[contains(normalize-space(),'Volume')]]",
         "//table[@data-test='historical-prices']",
         "//article//table[.//tbody]",
         "/html/body/div[1]/main/section/section/section/article/div[1]/div[3]/table",
@@ -57,6 +61,8 @@ class YahooFinanceStockSelectors:
 
     # --- Table body (tbody) for row iteration ---
     STOCKS_HTML_TABLE_BODY = [
+        "//div[@data-testid='history-table']//table/tbody",
+        "//table[.//th[normalize-space()='Date'] and .//th[contains(normalize-space(),'Volume')]]/tbody",
         "//table[@data-test='historical-prices']/tbody",
         "//article//table//tbody",
         "/html/body/div[1]/main/section/section/section/article/div[1]/div[3]/table/tbody",

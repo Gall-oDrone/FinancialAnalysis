@@ -12,7 +12,12 @@ from functools import lru_cache
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
-load_dotenv()
+try:
+    load_dotenv()
+except PermissionError as e:
+    # Unreadable .env (e.g. 600-mode host file bind-mounted into a container running as
+    # a different uid). Fall back to whatever is already in the environment.
+    print(f"Warning: could not read .env ({e}); using existing environment variables.")
 
 
 class DatabaseConfig:

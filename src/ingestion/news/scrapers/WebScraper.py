@@ -1,6 +1,13 @@
 import sys, os, csv
-sys.path.append('../../Storage')
-sys.path.append('../../BitsoApi')
+
+# Resolve sibling top-level packages (Storage/, BitsoApi/) from this file's location so the
+# import works regardless of the current working directory (notebook dir, repo root, papermill).
+# The legacy cwd-relative entries are kept for backwards compatibility.
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..'))
+for _p in (os.path.join(_REPO_ROOT, 'Storage'), os.path.join(_REPO_ROOT, 'BitsoApi'),
+           '../../Storage', '../../BitsoApi'):
+    if _p not in sys.path:
+        sys.path.append(_p)
 
 import time
 import json
@@ -8,7 +15,14 @@ import pandas as pd
 import uuid
 import pgConn
 import PostgresSQL_table_queries
-import ApiModel
+
+try:
+    import ApiModel  # BitsoApi/ApiModel.py — only needed by StocksScrapper.get_available_books()
+except ImportError as _api_model_err:
+    ApiModel = None
+    _API_MODEL_IMPORT_ERROR = _api_model_err
+    print(f"Warning: BitsoApi.ApiModel not importable ({_api_model_err}); "
+          "StocksScrapper.get_available_books() will be unavailable.")
 
 from datetime import datetime, timedelta
 

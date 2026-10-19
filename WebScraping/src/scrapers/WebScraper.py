@@ -1,6 +1,13 @@
 import sys, os, csv
-sys.path.append('../../Storage')
-sys.path.append('../../BitsoApi')
+
+# Resolve sibling top-level packages (Storage/, BitsoApi/) from this file's location so the
+# import works regardless of the current working directory (notebook dir, repo root, papermill).
+# The legacy cwd-relative entries are kept for backwards compatibility.
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..'))
+for _p in (os.path.join(_REPO_ROOT, 'Storage'), os.path.join(_REPO_ROOT, 'BitsoApi'),
+           '../../Storage', '../../BitsoApi'):
+    if _p not in sys.path:
+        sys.path.append(_p)
 
 import time
 import json
@@ -8,7 +15,14 @@ import pandas as pd
 import uuid
 import pgConn
 import PostgresSQL_table_queries
-import ApiModel
+
+try:
+    import ApiModel  # BitsoApi/ApiModel.py — only needed by StocksScrapper.get_available_books()
+except ImportError as _api_model_err:
+    ApiModel = None
+    _API_MODEL_IMPORT_ERROR = _api_model_err
+    print(f"Warning: BitsoApi.ApiModel not importable ({_api_model_err}); "
+          "StocksScrapper.get_available_books() will be unavailable.")
 
 from datetime import datetime, timedelta
 
@@ -27,6 +41,23 @@ from selenium.webdriver.chrome.service import Service as ChromeService
 
 from webdriver_manager.chrome import ChromeDriverManager
 from webdriver_manager.firefox import GeckoDriverManager
+
+# Explicit wait for the article body to hydrate. Was a fixed 1s inside viewFullNewsArticle()/
+# selectFullNewsElements(), which made slower machines (AWS/containers) skip most articles.
+ARTICLE_CONTENT_TIMEOUT = float(os.getenv("ARTICLE_CONTENT_TIMEOUT", "25"))
+# Bounded wait for Yahoo's client-side rendered historical-prices table (StocksScrapper).
+TABLE_RENDER_TIMEOUT = float(os.getenv("TABLE_RENDER_TIMEOUT", "10"))
+# 'eager': driver.get() returns at DOMContentLoaded instead of waiting for every ad/image.
+PAGE_LOAD_STRATEGY = os.getenv("PAGE_LOAD_STRATEGY", "eager")
+# Disable images + block ad/video URLs (less renderer memory, faster loads).
+BLOCK_HEAVY_RESOURCES = os.getenv("BLOCK_HEAVY_RESOURCES", "true").lower() in ("1", "true", "yes")
+BLOCKED_URL_PATTERNS = [
+    "*doubleclick.net*", "*googlesyndication.com*", "*googletagmanager.com*", "*google-analytics.com*",
+    "*taboola.com*", "*outbrain.com*", "*adsystem*", "*adnxs.com*", "*moatads.com*", "*scorecardresearch.com*",
+    "*ads.yahoo.com*", "*ads.yap.yahoo.com*", "*analytics.yahoo.com*", "*beap.gemini.yahoo.com*",
+    "*s.yimg.com/cv/*", "*s.yimg.com/uu/api/res/*",
+    "*video-api*", "*.mp4", "*.webm", "*.m3u8", "*.woff", "*.woff2", "*.ttf",
+]
 
 try:
     from WebScraping.src.selectors.stock_collector_selectors import (
@@ -53,30 +84,89 @@ class Scrapper:
         self.keepBrowserOpen = keepBrowserOpen
         self.set_driver_options()
         self.topics = topics
-        self.driver = webdriver.Chrome(service=ChromeService(ChromeDriverManager().install()), options=self.options)
+        self.driver = webdriver.Chrome(service=self._chrome_service(), options=self.options)
+        self._post_create_driver()
         self.df_store = DataFrameStore()
         self.db_conn = None
 
+    @staticmethod
+    def _chrome_service():
+        """Prefer a system chromedriver (CHROMEDRIVER_PATH or one on PATH, e.g. in the Docker
+        image, where it is version-matched to the installed browser) and only fall back to the
+        webdriver_manager download when none is available."""
+        import shutil
+        path = os.getenv("CHROMEDRIVER_PATH") or shutil.which("chromedriver")
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            print(f"Using system chromedriver: {path}")
+            return ChromeService(path)
+        print("No system chromedriver found; downloading one with webdriver_manager")
+        return ChromeService(ChromeDriverManager().install())
+
     def initDB(self, db_type, tablename, dbname, user, table_query):
         if db_type == 'postgres':
+            # PGDB* from the environment/.env take precedence; the arguments are legacy
+            # local defaults (e.g. 'cryptostocks'/'postgres') used only when nothing is configured.
+            dbname = os.getenv("PGDBNAME") or dbname
+            user = os.getenv("PGDBUSER") or user
             self.db_conn = pgConn.PgConn(tablename, dbname, user)
             self.db_conn.init_db(table_query)
         
     def set_driver_options(self):
         # Set desired options for the WebDriver
         self.options = webdriver.ChromeOptions()
-        self.options.add_argument("--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_13_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.5735.90 Safari/537.36")
+        self.options.page_load_strategy = PAGE_LOAD_STRATEGY
+        # Honour an explicit browser binary (e.g. CHROME_BIN=/usr/bin/chromium in Docker).
+        chrome_bin = os.getenv("CHROME_BIN")
+        if chrome_bin and os.path.isfile(chrome_bin):
+            self.options.binary_location = chrome_bin
         self.options.add_argument("--window-size=1920,1080")
         self.options.add_argument("--disable-extensions")
-        self.options.add_argument("--proxy-server='direct://'")
-        self.options.add_argument("--proxy-bypass-list=*")
-        self.options.add_argument("--start-maximized")
+        self.options.add_argument("--no-proxy-server")
         if self.debug == False:
-            self.options.add_argument('--headless')
+            self.options.add_argument('--headless=new')
         self.options.add_argument('--disable-gpu')
         self.options.add_argument('--disable-dev-shm-usage')
         self.options.add_argument('--no-sandbox')
         self.options.add_argument('--ignore-certificate-errors')
+        # Memory / CPU hygiene for long headless runs in containers
+        self.options.add_argument('--mute-audio')
+        self.options.add_argument('--disable-background-networking')
+        self.options.add_argument('--disable-background-timer-throttling')
+        self.options.add_argument('--disable-renderer-backgrounding')
+        self.options.add_argument('--renderer-process-limit=2')
+        self.options.add_argument('--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints')
+        self.options.add_argument('--disable-blink-features=AutomationControlled')
+        self.options.add_experimental_option("excludeSwitches", ["enable-automation", "enable-logging"])
+        self.options.add_experimental_option('useAutomationExtension', False)
+        prefs = {"profile.default_content_setting_values.notifications": 2}
+        if BLOCK_HEAVY_RESOURCES:
+            prefs["profile.managed_default_content_settings.images"] = 2
+            prefs["profile.managed_default_content_settings.media_stream"] = 2
+        self.options.add_experimental_option("prefs", prefs)
+
+    def _post_create_driver(self):
+        """Normalise the UA (drop the 'HeadlessChrome' token only, so UA and sec-ch-ua agree) and
+        block ad/media URLs via CDP. Both are best-effort."""
+        try:
+            ua = self.driver.execute_script("return navigator.userAgent") or ""
+            if "HeadlessChrome" in ua:
+                self.driver.execute_cdp_cmd("Network.setUserAgentOverride",
+                                            {"userAgent": ua.replace("HeadlessChrome", "Chrome")})
+        except Exception as e:
+            print("Could not normalise user-agent (continuing):", e)
+        if BLOCK_HEAVY_RESOURCES and BLOCKED_URL_PATTERNS:
+            try:
+                self.driver.execute_cdp_cmd("Network.enable", {})
+                self.driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": BLOCKED_URL_PATTERNS})
+            except Exception as e:
+                print("Could not apply CDP URL blocking (continuing without it):", e)
+        try:
+            caps = self.driver.capabilities
+            drv = str(caps.get("chrome", {}).get("chromedriverVersion", "?")).split(" ")[0]
+            print(f"Browser: {caps.get('browserName')} {caps.get('browserVersion')} | chromedriver: {drv} "
+                  f"| pageLoadStrategy: {caps.get('pageLoadStrategy')}")
+        except Exception:
+            pass
 
     def generate_random_id(self):
         from Storage.id_utils import random_bigint_id
@@ -535,7 +625,7 @@ class NewsScrapper(Scrapper):
             query_by_cls = By.CLASS_NAME
             query_html_el_root = 'caas-body-content'
             query_html_el_wrap = 'caas-content-wrapper'
-            wait = WebDriverWait(self.driver, 1)
+            wait = WebDriverWait(self.driver, ARTICLE_CONTENT_TIMEOUT)
             try:
                 root = wait.until(EC.presence_of_element_located((query_by_cls, query_html_el_root)))
                 self.clickOnReadMoreArticle()
@@ -549,7 +639,9 @@ class NewsScrapper(Scrapper):
         query_html_el='caas-body-content'
         # /html/body/div[3]/div/div/div/div[2]/div[1]/div/div[1]/div/article/div
         query_by=By.CLASS_NAME
-        wait = WebDriverWait(self.driver, 1)
+        # Yahoo hydrates the article with JS after DOMContentLoaded; a 1s wait here was the main
+        # reason articles were skipped on slower machines.
+        wait = WebDriverWait(self.driver, ARTICLE_CONTENT_TIMEOUT)
         try:
             el = wait.until(EC.presence_of_element_located((query_by, query_html_el)))
             self.printXPathAndClass(el)
@@ -558,7 +650,7 @@ class NewsScrapper(Scrapper):
             el = self.selectHTMLElements(el, query_by, query_html_el)
             self.selectFullNewsElements(el)
         except Exception as e:
-                print("error couldn't load full news article:", e)
+                print("error couldn't load full news article:", str(e).splitlines()[0] if str(e).strip() else type(e).__name__)
                 
     def selectUnorderList(self, html_element=''):
         show_text = False
@@ -740,6 +832,12 @@ class StocksScrapper(Scrapper):
         self.debugDB = False
     
     def get_available_books(self):
+        if ApiModel is None:
+            raise ImportError(
+                "BitsoApi/ApiModel.py is not available on sys.path, so available books cannot be "
+                "fetched. Make sure the repo's BitsoApi/ directory is present (in Docker it must be "
+                f"mounted or copied to /app/BitsoApi). Original error: {_API_MODEL_IMPORT_ERROR}"
+            )
         api = ApiModel.Api(timeout=5)
         avb_books = api.available_books()
         if self.print_book == True:
@@ -816,7 +914,11 @@ class StocksScrapper(Scrapper):
 
     def nomatchresult(self, book):
         try:
-            if self.driver.current_url == f"https://finance.yahoo.com/lookup?s={book.upper()}":
+            # Yahoo redirects unknown symbols to /lookup/?s=SYMBOL (newer, trailing slash) or
+            # to the home page with ?err=404; the legacy exact URL is kept for completeness.
+            cur = self.driver.current_url or ""
+            if (cur == f"https://finance.yahoo.com/lookup?s={book.upper()}"
+                    or "/lookup" in cur or "err=404" in cur):
                 print(f"no data was found for {book.upper()}")
                 return True
             no_results_el = find_element_with_fallbacks(
@@ -952,6 +1054,15 @@ class StocksScrapper(Scrapper):
                     # self.select_historical(time_period, frequency)
                     # time.sleep(3)
                     #self.isAtBottom()
+
+                    # The table is rendered client-side after DOMContentLoaded (pageLoadStrategy=eager),
+                    # so give it a bounded moment to appear before trying the selectors.
+                    try:
+                        WebDriverWait(self.driver, TABLE_RENDER_TIMEOUT).until(
+                            EC.presence_of_element_located((By.XPATH, "//table//tbody//tr"))
+                        )
+                    except TimeoutException:
+                        pass
 
                     table, saved_dom_path = find_element_with_fallbacks_or_save_dom(
                         self.driver,

@@ -18,14 +18,22 @@ echo "Press Ctrl+C to stop."
 echo "=========================================="
 
 ENV_ARGS=()
+ENV_MOUNT_DIR=""
+cleanup() { [[ -n "${ENV_MOUNT_DIR}" ]] && rm -rf "${ENV_MOUNT_DIR}"; }
+trap cleanup EXIT
 if [[ -f "${ENV_FILE}" ]]; then
-  ENV_ARGS=(--env-file "${ENV_FILE}" -v "${ENV_FILE}:/app/.env:ro")
+  # Container runs as uid 1000; a 600-mode host .env is unreadable if mounted directly
+  # (PermissionError in load_dotenv). Mount a readable temp copy instead.
+  ENV_MOUNT_DIR="$(mktemp -d)"
+  install -m 0644 "${ENV_FILE}" "${ENV_MOUNT_DIR}/.env"
+  ENV_ARGS=(--env-from-file "${ENV_FILE}" -v "${ENV_MOUNT_DIR}/.env:/app/.env:ro")
 fi
 
 docker compose run --rm \
   -p 8888:8888 \
   -v "${REPO_ROOT}/WebScraping:/app/WebScraping" \
   -v "${REPO_ROOT}/Storage:/app/Storage" \
+  -v "${REPO_ROOT}/BitsoApi:/app/BitsoApi" \
   -v "${REPO_ROOT}/src:/app/src" \
   -v "${REPO_ROOT}/notebooks:/app/notebooks" \
   -v "${REPO_ROOT}/logs:/app/logs" \

@@ -27,6 +27,7 @@ $composeArgs = @(
     "-p", "8888:8888",
     "-v", "${RepoRoot}/WebScraping:/app/WebScraping",
     "-v", "${RepoRoot}/Storage:/app/Storage",
+    "-v", "${RepoRoot}/BitsoApi:/app/BitsoApi",
     "-v", "${RepoRoot}/src:/app/src",
     "-v", "${RepoRoot}/notebooks:/app/notebooks",
     "-v", "${RepoRoot}/logs:/app/logs",

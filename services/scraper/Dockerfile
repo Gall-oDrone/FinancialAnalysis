@@ -28,6 +28,7 @@ RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r /t
 COPY config ./config
 COPY WebScraping ./WebScraping
 COPY Storage ./Storage
+COPY BitsoApi ./BitsoApi
 COPY utils ./utils
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh \
