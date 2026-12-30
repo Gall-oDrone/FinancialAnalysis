@@ -51,6 +51,10 @@ jobs:
             --wait \
             --timeout 10m
 
+      - name: Grant Airflow pod-launching rights in the workload namespace
+        run: |
+          kubectl apply -f k8s/airflow/rbac-pod-launcher.yaml
+
       - name: Show status
         run: |
           kubectl get pods,svc,cronjob -n "${{ env.NAMESPACE }}" || true

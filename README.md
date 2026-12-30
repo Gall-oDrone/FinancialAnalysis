@@ -120,6 +120,31 @@ bash eks/infrastructure/terraform/scripts/deploy/deploy-development-eks.sh
 
 See [eks/infrastructure/README.md](eks/infrastructure/README.md) for CloudFormation IDE stacks, environment overlays, and cleanup scripts. Deploy application workloads with [k8s/README.md](k8s/README.md).
 
+### Orchestration with Apache Airflow
+
+The end-to-end pipelines (scrape → raw data to S3 → ETL transforms → GenAI export) are
+orchestrated by two Airflow DAGs in [`dags/`](dags/README.md): `news_pipeline` (every 6h) and
+`stocks_pipeline` (every 4h). Each task runs the existing `scraper` / `etl` images — as pods on
+EKS (`KubernetesPodOperator`, installed by the Helm values in `k8s/airflow/`) or as containers
+on the local compose stack (`DockerOperator`):
+
+```bash
+make airflow-build                      # scraper + etl + airflow images
+echo "AIRFLOW_UID=$(id -u)" >> .env
+echo "DOCKER_GID=$(stat -c %g /var/run/docker.sock)" >> .env
+make airflow-up                         # http://localhost:8080 (admin/admin)
+make airflow-trigger-stocks_pipeline
+```
+
+### MLOps: MLflow, Hugging Face models, agent tracing
+
+[`docs/mlops.md`](docs/mlops.md) describes the local MLflow stack (`make mlflow-up`,
+UI at `http://localhost:5000`, artifacts in S3): ETL runs are tracked automatically when
+`MLFLOW_TRACKING_URI` is set, FinBERT-style Hugging Face models are versioned in the Model
+Registry (`register-model`), news sentiment is scored against BTC forward returns from the
+trading-bot Parquet archive (`evaluate-news-signal` / `news_signal_eval` DAG), and LLM calls of
+the agentic transform are traced (MLflow Tracing; AgentOps opt-in).
+
 ## Usage
 
 ### Web Scraping

@@ -1,0 +1,5 @@
+# Providers used by dags/financial_pipeline/operators.py.
+# Versions are resolved by the Airflow constraints file (see services/airflow/Dockerfile).
+apache-airflow-providers-docker
+apache-airflow-providers-cncf-kubernetes
+apache-airflow-providers-amazon

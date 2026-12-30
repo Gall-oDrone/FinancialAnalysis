@@ -597,6 +597,8 @@ class AgenticTextEnricher:
         """
         if df.empty:
             return df
+        from ml.tracking import tracked_run
+
         out = df.copy()
         to_process = len(df)
         if max_rows is not None:
@@ -604,24 +606,44 @@ class AgenticTextEnricher:
         progress_interval = max(1, to_process // 20)  # print ~20 times over the run
         date_range_msg = self._format_daterange_for_progress(df.iloc[:to_process])
         print(f"Agentic enrichment: processing {to_process} rows (daterange: {date_range_msg}, progress every {progress_interval} rows)")
-        for idx in range(to_process):
-            row = df.iloc[idx]
-            row_ix = out.index[idx]  # use index label for .at (handles list/dict values)
-            try:
-                parsed = self.enrich_row(row)
-                for key, value in parsed.items():
-                    if key not in out.columns:
-                        out[key] = None
-                    out.at[row_ix, key] = value
-            except Exception as e:
-                if self.skip_on_error:
-                    if "llm_error" not in out.columns:
-                        out["llm_error"] = None
-                    out.at[row_ix, "llm_error"] = str(e)
-                else:
-                    raise
-            if (idx + 1) % progress_interval == 0 or (idx + 1) == to_process:
-                print(f"  progress: {idx + 1}/{to_process} rows")
+        params = {
+            "provider": getattr(self.client, "provider_name", None),
+            "model": getattr(self.client, "model_id", None),
+            "task": type(self.task).__name__,
+            "rows": to_process,
+            "text_column": self.text_column,
+        }
+        with tracked_run("agentic_transform", experiment="etl-news", params=params) as run:
+            errors = 0
+            for idx in range(to_process):
+                row = df.iloc[idx]
+                row_ix = out.index[idx]  # use index label for .at (handles list/dict values)
+                try:
+                    parsed = self.enrich_row(row)
+                    for key, value in parsed.items():
+                        if key not in out.columns:
+                            out[key] = None
+                        out.at[row_ix, key] = value
+                    if parsed.get("llm_error"):
+                        errors += 1
+                except Exception as e:
+                    errors += 1
+                    if self.skip_on_error:
+                        if "llm_error" not in out.columns:
+                            out["llm_error"] = None
+                        out.at[row_ix, "llm_error"] = str(e)
+                    else:
+                        raise
+                if (idx + 1) % progress_interval == 0 or (idx + 1) == to_process:
+                    print(f"  progress: {idx + 1}/{to_process} rows")
+            run.log_metrics(
+                {
+                    "rows_processed": to_process,
+                    "llm_errors": errors,
+                    "llm_error_share": errors / to_process if to_process else 0.0,
+                    "seconds_per_row": run.elapsed_seconds / to_process if to_process else 0.0,
+                }
+            )
         print(f"Agentic enrichment done: {to_process} rows")
         return out
 

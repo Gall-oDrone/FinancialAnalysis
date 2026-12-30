@@ -5,7 +5,75 @@
 #   - scraper: Web scraping application with Selenium + Chrome
 #   - postgres: PostgreSQL database (latest version)
 #   - pgadmin: PostgreSQL administration interface
+#   - etl (profile `etl`): pipelines.etl_cli image
+#   - airflow-* (profile `airflow`): local Apache Airflow orchestrating scraper + etl
+#     via DockerOperator (see dags/README.md). Start with:
+#       docker compose --profile airflow up -d
+#   - mlflow-* (profile `mlops`): MLflow tracking server + model registry (UI :5000),
+#     artifacts in S3 (see docs/mlops.md). Start with:
+#       docker compose --profile mlops up -d
 # =============================================================================
+
+# Shared definition for the local Airflow containers (LocalExecutor + own Postgres).
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: services/airflow/Dockerfile
+  image: financial-analysis-airflow:latest
+  # AIRFLOW_UID: host uid so files written to ./logs/airflow are owned by you.
+  # DOCKER_GID:  gid of /var/run/docker.sock on the host (`stat -c %g /var/run/docker.sock`)
+  #              so the DockerOperator can talk to the daemon.
+  user: "${AIRFLOW_UID:-50000}:0"
+  group_add:
+    - "${DOCKER_GID:-999}"
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-postgres:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-change-me-local-only}
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+    AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: "15"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    PYTHONDONTWRITEBYTECODE: "1"
+    # --- Financial Analysis DAG settings (Airflow Variables via AIRFLOW_VAR_*) -----------
+    AIRFLOW_VAR_FA_RUNNER: docker
+    AIRFLOW_VAR_FA_ENVIRONMENT: ${ENVIRONMENT:-development}
+    AIRFLOW_VAR_FA_LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    AIRFLOW_VAR_FA_DOCKER_NETWORK: financial_network
+    AIRFLOW_VAR_FA_PG_HOST: postgres
+    AIRFLOW_VAR_FA_PG_PORT: "5432"
+    AIRFLOW_VAR_FA_PG_DBNAME: ${POSTGRES_DB:-financial_db}
+    AIRFLOW_VAR_FA_PG_USER: ${POSTGRES_USER:-financial_user}
+    AIRFLOW_VAR_FA_PG_PASSWORD: ${POSTGRES_PASSWORD:-financial_pass_123}
+    AIRFLOW_VAR_FA_AWS_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+    AIRFLOW_VAR_FA_AWS_DEFAULT_BUCKET: ${AWS_DEFAULT_BUCKET:-}
+    AIRFLOW_VAR_FA_AWS_NEWS_BUCKET: ${AWS_NEWS_BUCKET:-}
+    AIRFLOW_VAR_FA_AWS_STOCKS_BUCKET: ${AWS_DEFAULT_STOCKS_BUCKET:-}
+    AIRFLOW_VAR_FA_NEWS_TOPICS: ${NEWS_SCRAPE_TOPICS:-crypto}
+    AIRFLOW_VAR_FA_NEWS_SCHEDULE: ${FA_NEWS_SCHEDULE:-0 */6 * * *}
+    AIRFLOW_VAR_FA_STOCKS_SCHEDULE: ${FA_STOCKS_SCHEDULE:-0 */4 * * *}
+    # MLflow (profile `mlops`); task containers log runs here when the stack is up
+    AIRFLOW_VAR_FA_MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+    AIRFLOW_VAR_FA_TRADES_ARCHIVE_BUCKET: ${TRADES_ARCHIVE_BUCKET:-}
+    # Forwarded into task containers by the DockerOperator (see DOCKER_PASSTHROUGH_ENV)
+    AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+    AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    LLM_PROVIDER: ${LLM_PROVIDER:-}
+    LLM_MODEL: ${LLM_MODEL:-}
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - ./logs/airflow:/opt/airflow/logs
+    - /var/run/docker.sock:/var/run/docker.sock
+  networks:
+    - financial_network
+  depends_on:
+    airflow-postgres:
+      condition: service_healthy
 
 services:
   # ---------------------------------------------------------------------------
@@ -65,6 +133,7 @@ services:
     build:
       context: .
       dockerfile: services/scraper/Dockerfile
+    image: financial-analysis-scraper:latest   # referenced by the Airflow DAGs (FA_SCRAPER_IMAGE)
     container_name: financial_scraper
     restart: "no"
     environment:
@@ -118,6 +187,7 @@ services:
     build:
       context: .
       dockerfile: services/etl/Dockerfile
+    image: financial-analysis-etl:latest       # referenced by the Airflow DAGs (FA_ETL_IMAGE)
     container_name: financial_etl
     restart: "no"
     environment:
@@ -129,6 +199,19 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      AWS_DEFAULT_BUCKET: ${AWS_DEFAULT_BUCKET:-}
+      AWS_NEWS_BUCKET: ${AWS_NEWS_BUCKET:-}
+      AWS_DEFAULT_STOCKS_BUCKET: ${AWS_DEFAULT_STOCKS_BUCKET:-}
+      # MLflow tracking (no-op when the `mlops` profile is not running / var is empty)
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      ML_SENTIMENT_MODEL_PATH: ${ML_SENTIMENT_MODEL_PATH:-}
+      TRADES_ARCHIVE_BUCKET: ${TRADES_ARCHIVE_BUCKET:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGENTOPS_API_KEY: ${AGENTOPS_API_KEY:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - hf_cache:/home/appuser/.cache/huggingface   # keep downloaded HF models between runs
     networks:
       - financial_network
     depends_on:
@@ -137,6 +220,130 @@ services:
     profiles:
       - etl
     command: ["--help"]
+
+  # ---------------------------------------------------------------------------
+  # MLflow (profile `mlops`) — experiment tracking, model registry, LLM tracing
+  #   docker compose --profile mlops up -d        # UI: http://localhost:5000
+  # ---------------------------------------------------------------------------
+  mlflow-postgres:
+    image: postgres:16-alpine
+    container_name: financial_mlflow_postgres
+    restart: unless-stopped
+    profiles:
+      - mlops
+    environment:
+      POSTGRES_DB: mlflow
+      POSTGRES_USER: mlflow
+      POSTGRES_PASSWORD: ${MLFLOW_DB_PASSWORD:-mlflow}
+    volumes:
+      - mlflow_postgres_data:/var/lib/postgresql/data
+    networks:
+      - financial_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlflow -d mlflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mlflow:
+    build:
+      context: .
+      dockerfile: services/mlflow/Dockerfile
+    image: financial-analysis-mlflow:latest
+    container_name: financial_mlflow
+    restart: unless-stopped
+    profiles:
+      - mlops
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql+psycopg2://mlflow:${MLFLOW_DB_PASSWORD:-mlflow}@mlflow-postgres:5432/mlflow
+      # Artifacts: explicit destination, else <AWS_DEFAULT_BUCKET>/mlflow, else local volume
+      MLFLOW_ARTIFACTS_DESTINATION: ${MLFLOW_ARTIFACTS_DESTINATION:-s3://${AWS_DEFAULT_BUCKET:-}/mlflow}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+    networks:
+      - financial_network
+    depends_on:
+      mlflow-postgres:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Apache Airflow (profile `airflow`) — orchestrates scraper -> S3 -> ETL
+  #   docker compose --profile airflow up -d      # UI: http://localhost:8080 (admin/admin)
+  # ---------------------------------------------------------------------------
+  airflow-postgres:
+    image: postgres:16-alpine
+    container_name: financial_airflow_postgres
+    restart: unless-stopped
+    profiles:
+      - airflow
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+    networks:
+      - financial_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: financial_airflow_init
+    profiles:
+      - airflow
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+    command: version
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: financial_airflow_webserver
+    restart: unless-stopped
+    profiles:
+      - airflow
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: financial_airflow_scheduler
+    restart: unless-stopped
+    profiles:
+      - airflow
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
 
   # ---------------------------------------------------------------------------
   # Development Service (optional)
@@ -196,3 +403,11 @@ volumes:
     name: financial_postgres_data
   pgadmin_data:
     name: financial_pgadmin_data
+  airflow_postgres_data:
+    name: financial_airflow_postgres_data
+  mlflow_postgres_data:
+    name: financial_mlflow_postgres_data
+  mlflow_artifacts:
+    name: financial_mlflow_artifacts
+  hf_cache:
+    name: financial_hf_cache

@@ -1,85 +1,40 @@
 #!/usr/bin/env python
 """
-Script to run StockCollector notebook with progress tracking.
-This allows you to see output in real-time.
+Headless entrypoint for the Yahoo Finance historical prices collector (StockCollector.ipynb).
+
+Used by Airflow (dags/stocks_pipeline_dag.py), docker-compose and the Kubernetes scraper
+image. The notebook remains the single source of truth for the scraping logic; this script
+executes it unattended (via WebScraping/notebook_runner.py) and converts failures into an
+exit code so the orchestrator can retry / alert.
+
+Environment variables honoured by the notebook:
+  STOCK_SCRAPE_MAX_ROWS       most recent daily rows stored per book (default: 8)
+  STOCK_SCRAPE_FROM_BOOK      resume from this Bitso book, e.g. "eth-usd" (default: all books)
+  CHROME_BIN / CHROMEDRIVER_PATH, PGDB* (see env.example)
+
+Environment variables honoured by the runner:
+  NOTEBOOK_TIMEOUT_SECONDS, NOTEBOOK_OUTPUT_DIR, NOTEBOOK_FAIL_ON_ERROR, NOTEBOOK_SKIP_PIP
+
+Usage:
+  python WebScraping/run_stock_collector.py
+  STOCK_SCRAPE_MAX_ROWS=3 python WebScraping/run_stock_collector.py
 """
 
 import sys
-import os
+from pathlib import Path
 
-# Add paths
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../Storage'))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 
-from nbclient import NotebookClient
-import nbformat
-from datetime import datetime
+from notebook_runner import run_notebook_cli  # noqa: E402
 
-def run_notebook():
-    """Execute the StockCollector notebook."""
-    notebook_path = os.path.join(os.path.dirname(__file__), 'notebooks/StockCollector.ipynb')
-    
-    print("=" * 70)
-    print(f"Executing StockCollector Notebook")
-    print(f"Started at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 70)
-    print(f"Notebook: {notebook_path}")
-    print()
-    
-    # Read the notebook
-    with open(notebook_path, 'r', encoding='utf-8') as f:
-        nb = nbformat.read(f, as_version=4)
-    
-    # Execute the notebook
-    client = NotebookClient(
-        nb,
-        timeout=7200,  # 2 hours timeout (since processing all books)
-        kernel_name='python3',
-        resources={'metadata': {'path': os.path.dirname(notebook_path)}},
-        allow_errors=True  # Continue on errors
-    )
-    
-    try:
-        print("Starting execution...")
-        print("Note: This may take a long time if processing all books.")
-        print("Press Ctrl+C to stop (notebook will be saved with partial results)")
-        print("-" * 70)
-        print()
-        
-        client.execute()
-        
-        print()
-        print("=" * 70)
-        print(f"Notebook executed successfully!")
-        print(f"Completed at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print("=" * 70)
-        
-    except KeyboardInterrupt:
-        print()
-        print("=" * 70)
-        print("Execution interrupted by user")
-        print("Saving notebook with partial results...")
-        print("=" * 70)
-        
-    except Exception as e:
-        print()
-        print("=" * 70)
-        print(f"Error during execution: {e}")
-        print("Saving notebook with partial results...")
-        import traceback
-        traceback.print_exc()
-        print("=" * 70)
-        
-    finally:
-        # Save the executed notebook
-        print("Saving executed notebook...")
-        with open(notebook_path, 'w', encoding='utf-8') as f:
-            nbformat.write(nb, f)
-        print(f"Notebook saved to: {notebook_path}")
-        print()
-        print("=" * 70)
-        print("Done!")
-        print("=" * 70)
+NOTEBOOK = HERE / "notebooks" / "StockCollector.ipynb"
+DEFAULT_TIMEOUT_SECONDS = 2 * 60 * 60  # processing all Bitso USD books
+
+
+def main() -> int:
+    return run_notebook_cli(NOTEBOOK, name="stock_collector", default_timeout=DEFAULT_TIMEOUT_SECONDS)
+
 
 if __name__ == "__main__":
-    run_notebook()
+    sys.exit(main())

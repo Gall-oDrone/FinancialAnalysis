@@ -1,0 +1,4 @@
+# Helper package, not a DAG file — skip during DAG parsing.
+financial_pipeline/
+README.md
+requirements.txt

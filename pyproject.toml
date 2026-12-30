@@ -56,6 +56,13 @@ ml = [
 llm = [
     "openai>=1.0.0",
     "anthropic>=0.18.0",
+    "agentops>=0.4.0",  # optional hosted agent observability (AGENTOPS_API_KEY)
+]
+mlops = [
+    # MLflow tracking / model registry / tracing + Parquet access to the trades archive
+    "mlflow>=3.4,<4",
+    "pyarrow>=14.0.0",
+    "scipy>=1.10.0",
 ]
 mcp = [
     "mcp[cli]>=1.0.0",
@@ -76,7 +83,7 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["config*", "core*", "storage*", "ingestion*", "transform*", "export*", "pipelines*", "agents*"]
+include = ["config*", "core*", "storage*", "ingestion*", "transform*", "export*", "pipelines*", "agents*", "ml*"]
 exclude = ["tests*", "*.tests", "*.tests.*", "tests.*"]
 
 [tool.setuptools.package-dir]
@@ -104,7 +111,7 @@ extend-exclude = '''
 [tool.isort]
 profile = "black"
 line_length = 100
-known_first_party = ["config", "core", "storage", "ingestion", "transform", "export", "pipelines"]
+known_first_party = ["config", "core", "storage", "ingestion", "transform", "export", "pipelines", "agents", "ml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

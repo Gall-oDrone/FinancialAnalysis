@@ -8,6 +8,11 @@ Provides CLI commands for production ETL operations:
 - transform-stocks: Apply stock transformations
 - transform-news: Apply NLP transformations
 - export-genai: Export to JSONL for GenAI/RAG
+- register-model: Register a Hugging Face classifier in the MLflow Model Registry
+- evaluate-news-signal: Score sentiment backends against BTC forward returns (MLflow runs)
+
+When MLFLOW_TRACKING_URI is set (docker compose --profile mlops) every transform/export
+command records an MLflow run with params, data-quality metrics and a sample artifact.
 
 Usage:
     PYTHONPATH=src python -m pipelines.etl_cli ingest-stocks --since 2026-01-01 --until 2026-01-28
@@ -242,44 +247,53 @@ def transform_stocks(
     logger.info("TRANSFORM STOCKS")
     logger.info("=" * 60)
     
-    # Load data
-    if input_file:
-        logger.info(f"Loading data from {input_file}")
-        df = pd.read_csv(input_file)
-    else:
-        df = ingest_stocks(since=since, until=until, books=books)
-    
-    # Transform
-    from transform.stocks.stock_transformers import StockTransformationPipeline
-    
-    pipeline = StockTransformationPipeline()
-    transformed = pipeline.transform(df)
-    
-    logger.info(f"Transformation complete: {len(transformed)} records")
-    
-    # Save output
-    if output:
-        output_path = Path(output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        transformed.to_csv(output_path, index=False)
-        logger.info(f"Saved transformed data to {output_path}")
-    
-    # Upload to S3
-    if upload_s3:
-        settings = get_settings()
-        if settings.aws.default_bucket:
-            aws = CloudStorageProvider.AWS()
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"stocks_transformed_{timestamp}"
-            prefix = "transformed/stocks"
-            
-            aws.upload_dataframe_to_csv(
-                transformed,
-                settings.aws.default_bucket,
-                file_name,
-                prefix
-            )
-            logger.info(f"Uploaded to s3://{settings.aws.default_bucket}/{prefix}/{file_name}.csv")
+    from ml.tracking import stocks_metrics, tracked_run
+
+    params = {"since": since, "until": until, "books": books, "input_file": input_file, "upload_s3": upload_s3}
+    with tracked_run("transform_stocks", experiment="etl-stocks", params=params) as run:
+        # Load data
+        if input_file:
+            logger.info(f"Loading data from {input_file}")
+            df = pd.read_csv(input_file)
+        else:
+            df = ingest_stocks(since=since, until=until, books=books)
+        run.log_metrics({"rows_in": len(df)})
+        
+        # Transform
+        from transform.stocks.stock_transformers import StockTransformationPipeline
+        
+        pipeline = StockTransformationPipeline()
+        transformed = pipeline.transform(df)
+        
+        logger.info(f"Transformation complete: {len(transformed)} records")
+        run.log_metrics(stocks_metrics(transformed))
+        run.log_dataframe_sample(transformed, "stocks_transformed_sample.csv")
+        
+        # Save output
+        if output:
+            output_path = Path(output)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            transformed.to_csv(output_path, index=False)
+            logger.info(f"Saved transformed data to {output_path}")
+        
+        # Upload to S3
+        if upload_s3:
+            settings = get_settings()
+            if settings.aws.default_bucket:
+                aws = CloudStorageProvider.AWS()
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                file_name = f"stocks_transformed_{timestamp}"
+                prefix = "transformed/stocks"
+                
+                aws.upload_dataframe_to_csv(
+                    transformed,
+                    settings.aws.default_bucket,
+                    file_name,
+                    prefix
+                )
+                s3_uri = f"s3://{settings.aws.default_bucket}/{prefix}/{file_name}.csv"
+                logger.info(f"Uploaded to {s3_uri}")
+                run.set_tags({"s3_uri": s3_uri})
     
     return transformed
 
@@ -291,7 +305,8 @@ def transform_news(
     until: Optional[str] = None,
     output: Optional[str] = None,
     upload_s3: bool = False,
-    sentiment_backend: str = "vader"
+    sentiment_backend: str = "vader",
+    sentiment_model: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     Transform news data with NLP (sentiment, intent, keywords, tickers).
@@ -304,6 +319,8 @@ def transform_news(
         output: Output CSV path
         upload_s3: Upload to S3
         sentiment_backend: Sentiment analysis backend
+        sentiment_model: Model for the 'transformers' backend (HF id, alias such as
+            ``finbert-tone`` or MLflow URI ``models:/news-sentiment@champion``)
     
     Returns:
         Transformed DataFrame
@@ -312,50 +329,65 @@ def transform_news(
     logger.info("TRANSFORM NEWS")
     logger.info("=" * 60)
     
-    # Load data
-    if input_file:
-        logger.info(f"Loading data from {input_file}")
-        df = pd.read_csv(input_file)
-    else:
-        df = ingest_news(date=date, since=since, until=until)
-    
-    # Transform
-    from transform.news.text_transformers import TextTransformationPipeline
-    
-    pipeline = TextTransformationPipeline(
-        sentiment_backend=sentiment_backend,
-        extract_tickers=True
-    )
-    transformed = pipeline.transform(df)
-    
-    logger.info(f"Transformation complete: {len(transformed)} records")
-    
-    from pipelines.etl_transform import _prepare_news_dataframe_for_csv
-    df_for_csv = _prepare_news_dataframe_for_csv(transformed)
-    
-    # Save output (one logical row per line for correct column alignment)
-    if output:
-        output_path = Path(output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        df_for_csv.to_csv(output_path, index=False)
-        logger.info(f"Saved transformed data to {output_path}")
-    
-    # Upload to S3
-    if upload_s3:
-        settings = get_settings()
-        if settings.aws.default_bucket:
-            aws = CloudStorageProvider.AWS()
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_name = f"news_transformed_{timestamp}"
-            prefix = "transformed/news"
-            
-            aws.upload_dataframe_to_csv(
-                df_for_csv,
-                settings.aws.default_bucket,
-                file_name,
-                prefix
-            )
-            logger.info(f"Uploaded to s3://{settings.aws.default_bucket}/{prefix}/{file_name}.csv")
+    from ml.tracking import news_metrics, tracked_run
+
+    params = {
+        "date": date, "since": since, "until": until, "input_file": input_file,
+        "sentiment_backend": sentiment_backend, "sentiment_model": sentiment_model, "upload_s3": upload_s3,
+    }
+    with tracked_run("transform_news", experiment="etl-news", params=params) as run:
+        # Load data
+        if input_file:
+            logger.info(f"Loading data from {input_file}")
+            df = pd.read_csv(input_file)
+        else:
+            df = ingest_news(date=date, since=since, until=until)
+        run.log_metrics({"rows_in": len(df)})
+        
+        # Transform
+        from transform.news.text_transformers import TextTransformationPipeline
+        
+        pipeline = TextTransformationPipeline(
+            sentiment_backend=sentiment_backend,
+            sentiment_model=sentiment_model,
+            extract_tickers=True
+        )
+        if pipeline.sentiment_model_uri:
+            run.log_params({"sentiment_model_uri": pipeline.sentiment_model_uri})
+        transformed = pipeline.transform(df)
+        
+        logger.info(f"Transformation complete: {len(transformed)} records")
+        run.log_metrics(news_metrics(transformed))
+        
+        from pipelines.etl_transform import _prepare_news_dataframe_for_csv
+        df_for_csv = _prepare_news_dataframe_for_csv(transformed)
+        run.log_dataframe_sample(df_for_csv, "news_transformed_sample.csv")
+        
+        # Save output (one logical row per line for correct column alignment)
+        if output:
+            output_path = Path(output)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            df_for_csv.to_csv(output_path, index=False)
+            logger.info(f"Saved transformed data to {output_path}")
+        
+        # Upload to S3
+        if upload_s3:
+            settings = get_settings()
+            if settings.aws.default_bucket:
+                aws = CloudStorageProvider.AWS()
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                file_name = f"news_transformed_{timestamp}"
+                prefix = "transformed/news"
+                
+                aws.upload_dataframe_to_csv(
+                    df_for_csv,
+                    settings.aws.default_bucket,
+                    file_name,
+                    prefix
+                )
+                s3_uri = f"s3://{settings.aws.default_bucket}/{prefix}/{file_name}.csv"
+                logger.info(f"Uploaded to {s3_uri}")
+                run.set_tags({"s3_uri": s3_uri})
     
     return transformed
 
@@ -369,7 +401,9 @@ def export_genai(
     date: Optional[str] = None,
     output: Optional[str] = None,
     upload_s3: bool = False,
-    include_embeddings: bool = False
+    include_embeddings: bool = False,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
 ) -> int:
     """
     Export news to JSONL format for GenAI/RAG applications.
@@ -380,6 +414,8 @@ def export_genai(
         output: Output JSONL path
         upload_s3: Upload to S3
         include_embeddings: Generate and include embeddings
+        since: Start date (YYYY-MM-DD) when ingesting a range from DB (ignored if ``date`` set)
+        until: End date (YYYY-MM-DD) when ingesting a range from DB (ignored if ``date`` set)
     
     Returns:
         Number of records exported
@@ -388,54 +424,63 @@ def export_genai(
     logger.info("EXPORT FOR GENAI")
     logger.info("=" * 60)
     
-    # Load data
-    if input_file:
-        logger.info(f"Loading data from {input_file}")
-        df = pd.read_csv(input_file)
-    else:
-        # Get transformed data
-        logger.info("Fetching and transforming news...")
-        df = transform_news(date=date)
-    
-    # Generate embeddings if requested
-    if include_embeddings:
-        from export.genai_export import generate_embeddings
-        logger.info("Generating embeddings...")
-        df = generate_embeddings(df)
-    
-    # Export to JSONL
-    from export.genai_export import export_to_jsonl
-    
-    if not output:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output = f"output/genai_news_{timestamp}.jsonl"
-    
-    count = export_to_jsonl(
-        df,
-        output,
-        include_embeddings=include_embeddings
-    )
-    
-    # Upload to S3 if requested
-    if upload_s3:
-        from export.genai_export import export_to_s3_jsonl
+    from ml.tracking import tracked_run
+
+    params = {
+        "date": date, "since": since, "until": until, "input_file": input_file,
+        "include_embeddings": include_embeddings, "upload_s3": upload_s3,
+    }
+    with tracked_run("export_genai", experiment="etl-news", params=params) as run:
+        # Load data
+        if input_file:
+            logger.info(f"Loading data from {input_file}")
+            df = pd.read_csv(input_file)
+        else:
+            # Get transformed data
+            logger.info("Fetching and transforming news...")
+            df = transform_news(date=date, since=since, until=until)
         
-        settings = get_settings()
-        if settings.aws.default_bucket:
-            now = datetime.now()
-            timestamp = now.strftime("%Y%m%d_%H%M%S")
-            # Use partitioned path similar to CSV exports, but with format=jsonl
-            date_path = f"year={now.year}/month={now.month:02}/day={now.day:02}"
-            file_name = f"news_genai_{timestamp}"
-            prefix = f"genai/news/{date_path}"
+        # Generate embeddings if requested
+        if include_embeddings:
+            from export.genai_export import generate_embeddings
+            logger.info("Generating embeddings...")
+            df = generate_embeddings(df)
+        
+        # Export to JSONL
+        from export.genai_export import export_to_jsonl
+        
+        if not output:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            output = f"output/genai_news_{timestamp}.jsonl"
+        
+        count = export_to_jsonl(
+            df,
+            output,
+            include_embeddings=include_embeddings
+        )
+        run.log_metrics({"records_exported": count})
+        
+        # Upload to S3 if requested
+        if upload_s3:
+            from export.genai_export import export_to_s3_jsonl
             
-            export_to_s3_jsonl(
-                df,
-                settings.aws.default_bucket,
-                prefix,
-                file_name,
-                include_embeddings=include_embeddings
-            )
+            settings = get_settings()
+            if settings.aws.default_bucket:
+                now = datetime.now()
+                timestamp = now.strftime("%Y%m%d_%H%M%S")
+                # Use partitioned path similar to CSV exports, but with format=jsonl
+                date_path = f"year={now.year}/month={now.month:02}/day={now.day:02}"
+                file_name = f"news_genai_{timestamp}"
+                prefix = f"genai/news/{date_path}"
+                
+                s3_uri = export_to_s3_jsonl(
+                    df,
+                    settings.aws.default_bucket,
+                    prefix,
+                    file_name,
+                    include_embeddings=include_embeddings
+                )
+                run.set_tags({"s3_uri": s3_uri})
     
     logger.info(f"GenAI export complete: {count} records")
     return count
@@ -558,12 +603,86 @@ def export_genai_to_s3_from_db(
 
 
 # ============================================================================
+# MLOps Commands (MLflow Model Registry + signal evaluation)
+# ============================================================================
+
+def register_model(
+    hf_id: str,
+    name: str = "news-sentiment",
+    alias: Optional[str] = None,
+    task: str = "text-classification",
+    description: Optional[str] = None,
+) -> dict:
+    """
+    Download a Hugging Face text classifier and register it in the MLflow Model Registry.
+
+    Example: register_model("ProsusAI/finbert", name="news-sentiment", alias="champion")
+    afterwards ``transform-news --sentiment transformers --model models:/news-sentiment@champion``.
+    """
+    logger.info("=" * 60)
+    logger.info("REGISTER MODEL")
+    logger.info("=" * 60)
+    from ml.registry import register_hf_text_classifier
+
+    info = register_hf_text_classifier(hf_id, name=name, alias=alias, task=task, description=description)
+    logger.info("Registered: %s", info.to_dict())
+    return info.to_dict()
+
+
+def evaluate_news_signal(
+    since: str,
+    until: str,
+    backends: Optional[List[str]] = None,
+    book: str = "btc_usd",
+    horizons: Optional[List[str]] = None,
+    archive_bucket: Optional[str] = None,
+    archive_prefix: str = "trades_compacted",
+    output: Optional[str] = None,
+) -> dict:
+    """
+    Evaluate sentiment backends against BTC forward returns from the trading-bot Parquet archive.
+
+    One MLflow run per backend (experiment ``news-signal-eval``). Returns the metrics per backend.
+    """
+    logger.info("=" * 60)
+    logger.info("EVALUATE NEWS SIGNAL")
+    logger.info("=" * 60)
+    from ml.evaluation.news_signal import DEFAULT_HORIZONS, run_news_signal_evaluation
+
+    results = run_news_signal_evaluation(
+        since=since,
+        until=until,
+        backends=backends or ["vader"],
+        book=book,
+        horizons=horizons or list(DEFAULT_HORIZONS),
+        archive_bucket_name=archive_bucket,
+        archive_prefix=archive_prefix,
+    )
+    summary = {spec: ev.as_metrics() for spec, ev in results.items()}
+    for spec, metrics in summary.items():
+        logger.info("[%s] coverage=%.2f %s", spec, metrics.get("coverage", float("nan")),
+                    {k: round(v, 4) for k, v in metrics.items() if k.endswith(("ic_spearman", "hit_rate"))})
+    if output:
+        import json
+        output_path = Path(output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(summary, indent=2, default=str))
+        logger.info("Saved evaluation summary to %s", output_path)
+    return summary
+
+
+# ============================================================================
 # CLI Setup
 # ============================================================================
 
 def parse_book_list(value: str) -> List[str]:
     """Parse comma-separated book list."""
     return [b.strip() for b in value.split(',') if b.strip()]
+
+
+def parse_csv_list(value: str) -> List[str]:
+    """Parse a generic comma-separated list."""
+    return [v.strip() for v in value.split(',') if v.strip()]
 
 
 def main():
@@ -590,6 +709,14 @@ Examples:
   
   # Export for GenAI with embeddings
   python -m pipelines.etl_cli export-genai --date 2026-01-27 --embeddings
+
+  # Register FinBERT in the MLflow Model Registry and use it
+  python -m pipelines.etl_cli register-model --hf-id ProsusAI/finbert --name news-sentiment --alias champion
+  python -m pipelines.etl_cli transform-news --sentiment transformers --model models:/news-sentiment@champion
+
+  # Compare sentiment backends against BTC forward returns (needs TRADES_ARCHIVE_BUCKET)
+  python -m pipelines.etl_cli evaluate-news-signal --since 2026-10-20 --until 2026-10-27 \\
+      --backends vader,transformers:finbert-tone --horizons 1h,4h,24h
         """
     )
     
@@ -639,6 +766,7 @@ Examples:
     transform_news_parser.add_argument('--since', help='Start date for ingestion')
     transform_news_parser.add_argument('--until', help='End date for ingestion')
     transform_news_parser.add_argument('--sentiment', default='vader', choices=['vader', 'textblob', 'transformers'])
+    transform_news_parser.add_argument('--model', help="Model for --sentiment transformers: HF id, alias (finbert-tone) or models:/name@alias")
     transform_news_parser.add_argument('--output', help='Output CSV file path')
     transform_news_parser.add_argument('--upload-s3', action='store_true', help='Upload to S3')
     
@@ -649,9 +777,37 @@ Examples:
     )
     export_genai_parser.add_argument('--input', help='Transformed news CSV')
     export_genai_parser.add_argument('--date', help='Date to filter')
+    export_genai_parser.add_argument('--since', help='Start date for ingestion (YYYY-MM-DD)')
+    export_genai_parser.add_argument('--until', help='End date for ingestion (YYYY-MM-DD)')
     export_genai_parser.add_argument('--output', help='Output JSONL file path')
     export_genai_parser.add_argument('--embeddings', action='store_true', help='Generate embeddings')
     export_genai_parser.add_argument('--upload-s3', action='store_true', help='Upload to S3')
+    
+    # Register model command (MLflow Model Registry)
+    register_model_parser = subparsers.add_parser(
+        'register-model',
+        help='Register a Hugging Face text classifier in the MLflow Model Registry'
+    )
+    register_model_parser.add_argument('--hf-id', required=True, help='Hugging Face model id or alias (finbert, finbert-tone, twitter-roberta)')
+    register_model_parser.add_argument('--name', default='news-sentiment', help='Registered model name')
+    register_model_parser.add_argument('--alias', help='Alias to point at the new version, e.g. champion')
+    register_model_parser.add_argument('--task', default='text-classification', help='transformers pipeline task')
+    register_model_parser.add_argument('--description', help='Model version description')
+    
+    # Evaluate news signal command
+    eval_parser = subparsers.add_parser(
+        'evaluate-news-signal',
+        help='Evaluate sentiment backends against BTC forward returns (MLflow runs)'
+    )
+    eval_parser.add_argument('--since', required=True, help='Start date (YYYY-MM-DD)')
+    eval_parser.add_argument('--until', required=True, help='End date (YYYY-MM-DD)')
+    eval_parser.add_argument('--backends', type=parse_csv_list, default=['vader'],
+                             help='Comma-separated: vader,textblob,transformers,transformers:finbert-tone,models:/news-sentiment@champion')
+    eval_parser.add_argument('--book', default='btc_usd', help='Archive book (btc_usd, btc_mxn)')
+    eval_parser.add_argument('--horizons', type=parse_csv_list, default=['1h', '4h', '24h'], help='Comma-separated horizons')
+    eval_parser.add_argument('--archive-bucket', help='Trades archive bucket (default: TRADES_ARCHIVE_BUCKET)')
+    eval_parser.add_argument('--archive-prefix', default='trades_compacted', help='Archive prefix')
+    eval_parser.add_argument('--output', help='Write the metrics summary JSON here')
     
     args = parser.parse_args()
     
@@ -697,7 +853,8 @@ Examples:
                 until=args.until,
                 output=args.output,
                 upload_s3=args.upload_s3,
-                sentiment_backend=args.sentiment
+                sentiment_backend=args.sentiment,
+                sentiment_model=args.model,
             )
         
         elif args.command == 'export-genai':
@@ -706,7 +863,30 @@ Examples:
                 date=args.date,
                 output=args.output,
                 upload_s3=args.upload_s3,
-                include_embeddings=args.embeddings
+                include_embeddings=args.embeddings,
+                since=args.since,
+                until=args.until,
+            )
+        
+        elif args.command == 'register-model':
+            register_model(
+                hf_id=args.hf_id,
+                name=args.name,
+                alias=args.alias,
+                task=args.task,
+                description=args.description,
+            )
+        
+        elif args.command == 'evaluate-news-signal':
+            evaluate_news_signal(
+                since=args.since,
+                until=args.until,
+                backends=args.backends,
+                book=args.book,
+                horizons=args.horizons,
+                archive_bucket=args.archive_bucket,
+                archive_prefix=args.archive_prefix,
+                output=args.output,
             )
         
         logger.info("\n" + "=" * 60)

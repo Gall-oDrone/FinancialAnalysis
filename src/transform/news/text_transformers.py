@@ -207,8 +207,18 @@ class SentimentAnalyzer(BaseTransformer):
         - 'transformers': HuggingFace Transformers (accurate, slower)
     """
     
-    def __init__(self, backend: str = "vader"):
+    def __init__(self, backend: str = "vader", model: Optional[str] = None):
+        """
+        Args:
+            backend: 'vader', 'textblob' or 'transformers'
+            model: For the 'transformers' backend: a Hugging Face model id
+                (``ProsusAI/finbert``), a short alias (``finbert-tone``) or an MLflow URI
+                (``models:/news-sentiment@champion``). Defaults to ``ML_SENTIMENT_MODEL_PATH``
+                and finally FinBERT.
+        """
         self.backend = backend
+        self.model = model
+        self.model_uri: Optional[str] = None
         self._analyzer = None
         self._initialize_backend()
     
@@ -239,14 +249,16 @@ class SentimentAnalyzer(BaseTransformer):
         
         elif self.backend == "transformers":
             try:
-                from transformers import pipeline
-                self._analyzer = pipeline(
-                    "sentiment-analysis",
-                    model="ProsusAI/finbert",  # Financial domain model
+                from ml.registry import load_text_classification_pipeline, resolve_sentiment_model
+
+                self.model_uri = resolve_sentiment_model(self.model)
+                self._analyzer = load_text_classification_pipeline(
+                    self.model_uri,
+                    task="sentiment-analysis",
                     truncation=True,
-                    max_length=512
+                    max_length=512,
                 )
-                logger.info("Initialized FinBERT transformer sentiment analyzer")
+                logger.info("Initialized transformer sentiment analyzer: %s", self.model_uri)
             except ImportError:
                 logger.error("Transformers not installed. Install with: pip install transformers torch")
                 raise
@@ -322,7 +334,7 @@ class SentimentAnalyzer(BaseTransformer):
         text = text[:4000] if len(text) > 4000 else text
         
         result = self._analyzer(text)[0]
-        label_str = result['label'].lower()
+        label_str = _normalize_sentiment_label(result['label'])
         score = result['score']
         
         if label_str == 'positive':
@@ -354,6 +366,21 @@ class SentimentAnalyzer(BaseTransformer):
     def transform_batch(self, texts: List[str]) -> List[SentimentResult]:
         """Analyze sentiment for a batch of texts."""
         return [self.transform(text) for text in texts]
+
+
+# Label names differ between Hugging Face sentiment models:
+#   ProsusAI/finbert            -> positive / negative / neutral
+#   yiyanghkust/finbert-tone    -> Positive / Negative / Neutral
+#   cardiffnlp/twitter-roberta  -> positive / neutral / negative (older: LABEL_0..2)
+_SENTIMENT_LABEL_ALIASES = {
+    "positive": "positive", "pos": "positive", "bullish": "positive", "label_2": "positive",
+    "negative": "negative", "neg": "negative", "bearish": "negative", "label_0": "negative",
+    "neutral": "neutral", "neu": "neutral", "label_1": "neutral",
+}
+
+
+def _normalize_sentiment_label(raw: str) -> str:
+    return _SENTIMENT_LABEL_ALIASES.get(str(raw).strip().lower(), "neutral")
 
 
 # ============================================================================
@@ -757,7 +784,8 @@ class TextTransformationPipeline:
         use_transformer_intents: bool = False,
         keyword_method: str = "tfidf",
         keyword_top_n: int = 10,
-        extract_tickers: bool = True
+        extract_tickers: bool = True,
+        sentiment_model: Optional[str] = None,
     ):
         """
         Initialize the transformation pipeline.
@@ -768,13 +796,17 @@ class TextTransformationPipeline:
             keyword_method: 'tfidf', 'spacy', or 'rake'
             keyword_top_n: Number of top keywords to extract
             extract_tickers: Whether to extract ticker symbols
+            sentiment_model: Model for the 'transformers' backend (HF id, alias or
+                ``models:/...`` MLflow URI); defaults to ``ML_SENTIMENT_MODEL_PATH`` / FinBERT
         """
         self.preprocessor = TextPreprocessor()
         self.extract_tickers = extract_tickers
+        self.sentiment_backend = sentiment_backend
         
         logger.info("Initializing text transformation pipeline...")
         
-        self.sentiment_analyzer = SentimentAnalyzer(backend=sentiment_backend)
+        self.sentiment_analyzer = SentimentAnalyzer(backend=sentiment_backend, model=sentiment_model)
+        self.sentiment_model_uri = self.sentiment_analyzer.model_uri
         self.intent_extractor = IntentExtractor(use_transformers=use_transformer_intents)
         self.keyword_extractor = KeywordExtractor(method=keyword_method, top_n=keyword_top_n)
         

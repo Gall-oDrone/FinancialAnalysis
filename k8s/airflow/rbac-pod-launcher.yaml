@@ -1,0 +1,50 @@
+# Allow the Airflow release (namespace `airflow`) to launch KubernetesPodOperator pods in the
+# workload namespace where financial-analysis-config / financial-analysis-secrets live.
+#
+#   kubectl apply -f k8s/airflow/rbac-pod-launcher.yaml
+#
+# The Helm chart only grants pod-launching rights inside its own namespace; this RoleBinding
+# extends them to FA_K8S_NAMESPACE (see dags/financial_pipeline/config.py). With CeleryExecutor
+# the operator runs inside the worker pods (SA `airflow-worker`); the scheduler SA is included
+# for LocalExecutor/KubernetesExecutor setups.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: airflow-pod-launcher
+  namespace: financial-analysis-dev
+  labels:
+    app: financial-analysis
+    component: airflow
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "delete", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: airflow-pod-launcher
+  namespace: financial-analysis-dev
+  labels:
+    app: financial-analysis
+    component: airflow
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: airflow-pod-launcher
+subjects:
+  - kind: ServiceAccount
+    name: airflow-worker
+    namespace: airflow
+  - kind: ServiceAccount
+    name: airflow-scheduler
+    namespace: airflow

@@ -14,6 +14,12 @@ lxml>=4.9.0
 tenacity>=8.2.0
 python-dateutil>=2.8.2
 
+# Headless notebook execution (WebScraping/run_news_collector.py, run_stock_collector.py)
+# used by Airflow / CronJobs — the notebooks are the source of truth for scraping logic.
+nbformat>=5.9.0
+nbclient>=0.9.0
+ipykernel>=6.25.0
+
 # ETL notebooks (notebooks/etl/*) run via docker/start_jupyter — agentic + text transform
 openai>=1.0.0
 nltk>=3.8.1

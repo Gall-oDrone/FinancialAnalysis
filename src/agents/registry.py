@@ -69,4 +69,12 @@ def get_llm_client(
     if config is None:
         config = AgentConfig(provider=provider)
 
+    # MLflow tracing / AgentOps (no-ops unless configured; never raises)
+    try:
+        from ml.observability import enable_llm_observability
+
+        enable_llm_observability()
+    except Exception:  # pragma: no cover - optional dependency path
+        pass
+
     return _registry[provider](config)

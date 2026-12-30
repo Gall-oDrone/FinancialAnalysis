@@ -27,8 +27,12 @@ RUN python -m spacy download en_core_web_sm 2>/dev/null || true \
     && python -m nltk.downloader punkt stopwords vader_lexicon 2>/dev/null || true
 
 RUN useradd --create-home --uid 1000 appuser \
-    && mkdir -p /app/logs /app/data \
-    && chown -R appuser:appuser /app
+    && mkdir -p /app/logs /app/data /home/appuser/.cache/huggingface \
+    && chown -R appuser:appuser /app /home/appuser/.cache
+
+# Hugging Face model cache (mounted as the `hf_cache` volume in docker-compose so FinBERT & co.
+# are downloaded once). Pre-created above so a fresh named volume inherits appuser ownership.
+ENV HF_HOME=/home/appuser/.cache/huggingface
 
 USER appuser
 

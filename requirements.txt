@@ -37,3 +37,10 @@ numpy>=1.24.0
 # Agentic AI (LLM clients for ETL transform stage) – required for agentic news transform
 openai>=1.0.0
 # anthropic>=0.18.0  # optional: for LLM_PROVIDER=claude
+# agentops>=0.4.0    # optional: hosted agent observability (set AGENTOPS_API_KEY)
+
+# MLOps – experiment tracking, model registry, LLM tracing (docker compose --profile mlops)
+# and Parquet access to the trading-bot trades archive (evaluate-news-signal)
+mlflow>=3.4,<4
+pyarrow>=14.0.0
+scipy>=1.10.0
