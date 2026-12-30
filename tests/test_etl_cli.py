@@ -3,6 +3,7 @@ Tests for ETL CLI helpers (especially GenAI JSONL export from Postgres to S3).
 """
 
 from datetime import datetime
+import sys
 try:
     from unittest.mock import patch, MagicMock  # Python 3
 except ImportError:
@@ -64,4 +65,39 @@ class TestExportGenaiToS3FromDb:
         assert "month=01" in prefix_path
         assert "day=27" in prefix_path
         assert "format=jsonl" in prefix_path
+
+
+class TestTransformNewsAgenticCommand:
+    """`transform-news-agentic` is the command the Airflow task `agentic_transform_news` runs."""
+
+    ARGV = [
+        "etl_cli", "transform-news-agentic",
+        "--since", "2026-12-28", "--until", "2026-12-29", "--max-rows", "50", "--upload-s3",
+    ]
+
+    def test_arguments_reach_the_batch_step(self, capsys):
+        from pipelines import etl_cli
+        from pipelines.agentic_news import AgenticNewsResult
+
+        result = AgenticNewsResult(in_window=7, already_enriched=4, pending=3, attempted=2, succeeded=2, saved=2)
+        with patch("pipelines.agentic_news.run_agentic_news_etl", return_value=result) as run, \
+                patch.object(sys, "argv", self.ARGV):
+            assert etl_cli.main() == 0
+
+        run.assert_called_once_with(
+            since="2026-12-28", until="2026-12-29", date=None, max_rows=50, save_every=25,
+            reprocess=False, upload_s3=True, provider=None,
+        )
+        # the outcome is printed, because the image shows no INFO logs in the Airflow task log
+        assert (
+            "Agentic transform: 7 articles in window, 4 already enriched, 2 sent to the LLM, "
+            "2 saved, 0 failed, 1 left for the next run"
+        ) in capsys.readouterr().out
+
+    def test_a_failed_run_gives_a_non_zero_exit_code(self):
+        from pipelines import etl_cli
+
+        with patch("pipelines.agentic_news.run_agentic_news_etl", side_effect=RuntimeError("All 3 LLM calls failed")), \
+                patch.object(sys, "argv", self.ARGV):
+            assert etl_cli.main() == 1
 

@@ -7,6 +7,7 @@ Provides CLI commands for production ETL operations:
 - ingest-news: Read news from PostgreSQL with date filters  
 - transform-stocks: Apply stock transformations
 - transform-news: Apply NLP transformations
+- transform-news-agentic: LLM (agentic) enrichment of news; skips articles already enriched
 - export-genai: Export to JSONL for GenAI/RAG
 - register-model: Register a Hugging Face classifier in the MLflow Model Registry
 - evaluate-news-signal: Score sentiment backends against BTC forward returns (MLflow runs)
@@ -392,6 +393,65 @@ def transform_news(
     return transformed
 
 
+def transform_news_agentic(
+    date: Optional[str] = None,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    max_rows: Optional[int] = None,
+    save_every: Optional[int] = None,
+    reprocess: bool = False,
+    upload_s3: bool = False,
+    provider: Optional[str] = None,
+) -> dict:
+    """
+    Enrich news with the LLM (agentic transform, ``FinancialMetricsTask``).
+
+    Same flow as ``notebooks/etl/ETL-Transform-Text.ipynb`` with ``USE_AGENTIC_ONLY = True``:
+    raw news -> LLM -> Postgres ``financial_news_transformed`` (``agentic_enabled = true``)
+    and, with ``upload_s3``, the ``agentic=true/`` per-article and day CSVs. Articles that
+    already have a successful enrichment are skipped, so the command is safe to schedule.
+
+    Args:
+        date: Specific date to enrich
+        since: Start date
+        until: End date
+        max_rows: Cap on LLM calls for this run (oldest articles first); None or <= 0 = no cap
+        save_every: Persist after this many rows (default 25)
+        reprocess: Enrich again even when a successful enrichment is stored
+        upload_s3: Upload per-article and day CSVs to S3
+        provider: LLM provider (openai, claude); default LLM_PROVIDER
+
+    Returns:
+        Counts of the run (see ``pipelines.agentic_news.AgenticNewsResult``)
+    """
+    logger.info("=" * 60)
+    logger.info("TRANSFORM NEWS (AGENTIC / LLM)")
+    logger.info("=" * 60)
+
+    from pipelines.agentic_news import DEFAULT_SAVE_EVERY, run_agentic_news_etl
+
+    result = run_agentic_news_etl(
+        since=since,
+        until=until,
+        date=date,
+        max_rows=max_rows,
+        save_every=DEFAULT_SAVE_EVERY if save_every is None else save_every,
+        reprocess=reprocess,
+        upload_s3=upload_s3,
+        provider=provider,
+    )
+    summary = result.to_dict()
+    logger.info("Agentic transform complete: %s", summary)
+    # The ETL image does not show INFO logs on the console, so print the outcome for the
+    # Airflow task log (like the progress lines of AgenticTextEnricher).
+    print(
+        "Agentic transform: {in_window} articles in window, {already_enriched} already enriched, "
+        "{attempted} sent to the LLM, {saved} saved, {failed} failed, "
+        "{deferred} left for the next run, {s3_objects} S3 objects written".format(**summary)
+    )
+    return summary
+
+
 # ============================================================================
 # Export Commands
 # ============================================================================
@@ -706,6 +766,9 @@ Examples:
   
   # Transform news with specific sentiment backend
   python -m pipelines.etl_cli transform-news --sentiment vader
+
+  # Enrich news with the LLM (agentic transform); already-enriched articles are skipped
+  python -m pipelines.etl_cli transform-news-agentic --since 2026-01-26 --until 2026-01-27 --max-rows 200 --upload-s3
   
   # Export for GenAI with embeddings
   python -m pipelines.etl_cli export-genai --date 2026-01-27 --embeddings
@@ -716,7 +779,7 @@ Examples:
 
   # Compare sentiment backends against BTC forward returns (needs TRADES_ARCHIVE_BUCKET)
   python -m pipelines.etl_cli evaluate-news-signal --since 2026-10-20 --until 2026-10-27 \\
-      --backends vader,transformers:finbert-tone --horizons 1h,4h,24h
+      --backends vader,transformers:finbert-tone,llm --horizons 1h,4h,24h
         """
     )
     
@@ -769,6 +832,20 @@ Examples:
     transform_news_parser.add_argument('--model', help="Model for --sentiment transformers: HF id, alias (finbert-tone) or models:/name@alias")
     transform_news_parser.add_argument('--output', help='Output CSV file path')
     transform_news_parser.add_argument('--upload-s3', action='store_true', help='Upload to S3')
+
+    # Agentic (LLM) news transform command
+    agentic_news_parser = subparsers.add_parser(
+        'transform-news-agentic',
+        help='Enrich news with the LLM (agentic transform); skips articles already enriched'
+    )
+    agentic_news_parser.add_argument('--date', help='Specific date to enrich')
+    agentic_news_parser.add_argument('--since', help='Start date (YYYY-MM-DD)')
+    agentic_news_parser.add_argument('--until', help='End date (YYYY-MM-DD)')
+    agentic_news_parser.add_argument('--max-rows', type=int, help='Cap on LLM calls for this run, oldest articles first (0 = no cap)')
+    agentic_news_parser.add_argument('--save-every', type=int, help='Persist after this many rows (default 25)')
+    agentic_news_parser.add_argument('--reprocess', action='store_true', help='Enrich again even when a successful enrichment is stored')
+    agentic_news_parser.add_argument('--upload-s3', action='store_true', help='Upload per-article and day CSVs (agentic=true/ paths)')
+    agentic_news_parser.add_argument('--provider', help='LLM provider: openai or claude (default: LLM_PROVIDER)')
     
     # Export GenAI command
     export_genai_parser = subparsers.add_parser(
@@ -802,7 +879,8 @@ Examples:
     eval_parser.add_argument('--since', required=True, help='Start date (YYYY-MM-DD)')
     eval_parser.add_argument('--until', required=True, help='End date (YYYY-MM-DD)')
     eval_parser.add_argument('--backends', type=parse_csv_list, default=['vader'],
-                             help='Comma-separated: vader,textblob,transformers,transformers:finbert-tone,models:/news-sentiment@champion')
+                             help='Comma-separated: vader,textblob,transformers,transformers:finbert-tone,models:/news-sentiment@champion,'
+                                  'llm (stored agentic scores; llm:forward_sentiment picks another llm_* column)')
     eval_parser.add_argument('--book', default='btc_usd', help='Archive book (btc_usd, btc_mxn)')
     eval_parser.add_argument('--horizons', type=parse_csv_list, default=['1h', '4h', '24h'], help='Comma-separated horizons')
     eval_parser.add_argument('--archive-bucket', help='Trades archive bucket (default: TRADES_ARCHIVE_BUCKET)')
@@ -855,6 +933,18 @@ Examples:
                 upload_s3=args.upload_s3,
                 sentiment_backend=args.sentiment,
                 sentiment_model=args.model,
+            )
+        
+        elif args.command == 'transform-news-agentic':
+            transform_news_agentic(
+                date=args.date,
+                since=args.since,
+                until=args.until,
+                max_rows=args.max_rows,
+                save_every=args.save_every,
+                reprocess=args.reprocess,
+                upload_s3=args.upload_s3,
+                provider=args.provider,
             )
         
         elif args.command == 'export-genai':

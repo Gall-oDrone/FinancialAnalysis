@@ -52,6 +52,7 @@ docker compose build etl  # picks up mlflow / pyarrow / scipy
 |-----------|-----------|----------|--------|---------|-----------|
 | `transform-news` | `etl-news` | `transform_news` | window, backend, model URI | rows, sentiment shares, ticker coverage, duration | sample CSV, schema |
 | `agentic_transform` (nested) | `etl-news` | `agentic_transform` | provider, model, task | rows, llm_errors, seconds/row + **LLM traces** | – |
+| `transform-news-agentic` | `etl-news` | `agentic_transform_news` | window, max_rows, provider, model | in window, already enriched, attempted, saved, llm_errors, deferred | – (one nested `agentic_transform` run per saved chunk) |
 | `export-genai` | `etl-news` | `export_genai` | window, embeddings | records_exported, duration | – (S3 URI tag) |
 | `transform-stocks` | `etl-stocks` | `transform_stocks` | window, books | rows, books, indicator NaN shares | sample CSV, schema |
 | `evaluate-news-signal` | `news-signal-eval` | `news-signal-<backend>` | window, book, horizons, model | IC, hit rate, bucket returns, coverage per horizon | per-article table |
@@ -90,11 +91,17 @@ per sentiment bucket, long–short spread and coverage.
 
 ```bash
 docker compose run --rm etl evaluate-news-signal --since 2026-10-20 --until 2026-10-27 \
-    --backends vader,transformers,transformers:finbert-tone --horizons 1h,4h,24h
+    --backends vader,transformers,transformers:finbert-tone,llm --horizons 1h,4h,24h
 ```
 
+The `llm` backend scores what the agentic transform stored in Postgres
+(`financial_news_transformed.llm_overall_sentiment`; `llm:forward_sentiment` picks another
+`llm_*` score). It calls no LLM. Articles without a stored score are left out and reported as
+`llm_scored` / `llm_score_coverage`, so enrich the window first (`transform-news-agentic`).
+
 Compare the backends side by side in the `news-signal-eval` experiment (select runs → *Compare*).
-The `news_signal_eval` Airflow DAG runs this daily over a settled 7-day window.
+The `news_signal_eval` Airflow DAG runs this daily over a settled 7-day window
+(`FA_EVAL_BACKENDS`, default `vader,transformers,llm`).
 
 > [!WARNING]
 > With a few dozen articles per week the IC is noisy — treat early numbers as a smoke test of
@@ -105,6 +112,10 @@ The `news_signal_eval` Airflow DAG runs this daily over a settled 7-day window.
 When tracking is on, every OpenAI/Anthropic call made by the agentic transform is captured as
 an MLflow **trace** (prompt, completion, latency, tokens) under the `agentic_transform` run —
 open the run and switch to the *Traces* tab. Set `MLFLOW_TRACING_ENABLED=false` to disable.
+
+The agentic transform runs unattended as `transform-news-agentic` (Airflow task
+`agentic_transform_news`, opt-in with `FA_NEWS_ENABLE_AGENTIC=true`; see
+[`dags/README.md`](../dags/README.md)).
 
 AgentOps is optional: `pip install agentops` (in the `llm` extra) and set `AGENTOPS_API_KEY`;
 a session is opened automatically when a client is created through `agents.registry`.

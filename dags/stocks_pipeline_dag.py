@@ -14,6 +14,12 @@ stocks_pipeline — Yahoo Finance historical prices for Bitso books: scrape -> r
   (``FA_STOCKS_TRANSFORM_LOOKBACK_DAYS``, default 90 days — rolling indicators need history) and
   uploads to ``s3://<bucket>/transformed/stocks/``.
 
+Schedule: once a day at 23:30 UTC (``FA_STOCKS_SCHEDULE``). Late in the UTC day on purpose:
+the collector also stores the candle of the day that is still in progress, and an existing
+``(book, date)`` row is never updated (``ON CONFLICT DO NOTHING``). A run shortly after
+midnight would therefore keep a nearly empty candle for that day; at 23:30 it is almost
+complete, and one retry still fits in before midnight.
+
 Settings (Airflow Variables or env, see dags/financial_pipeline/config.py):
   FA_RUNNER, FA_STOCKS_SCHEDULE, FA_STOCK_SCRAPE_MAX_ROWS, FA_STOCKS_BOOKS,
   FA_STOCKS_RAW_LOOKBACK_DAYS, FA_STOCKS_TRANSFORM_LOOKBACK_DAYS, FA_AWS_DEFAULT_BUCKET, ...
@@ -31,7 +37,7 @@ from financial_pipeline.operators import ROLE_ETL, ROLE_SCRAPER, default_args, m
 
 settings = load_settings()
 
-SCHEDULE = setting("FA_STOCKS_SCHEDULE", "0 */4 * * *")
+SCHEDULE = setting("FA_STOCKS_SCHEDULE", "30 23 * * *")
 MAX_ROWS = setting_int("FA_STOCK_SCRAPE_MAX_ROWS", 8)
 BOOKS = setting("FA_STOCKS_BOOKS", None)  # optional comma-separated filter for the ETL steps
 RAW_LOOKBACK_DAYS = setting_int("FA_STOCKS_RAW_LOOKBACK_DAYS", 7)

@@ -11,6 +11,7 @@
 | [TOOLS_AND_MCP.md](TOOLS_AND_MCP.md) | CLI tools and MCP |
 | [KUBERNETES-DEPLOYMENT-PLAN.md](KUBERNETES-DEPLOYMENT-PLAN.md) | Kubernetes deployment plan |
 | [NEXT-STEPS.md](NEXT-STEPS.md) | Implementation checklist |
+| [airflow-agentic-update-2026-12-30.md](airflow-agentic-update-2026-12-30.md) | Update: Airflow running the pipelines locally, agentic (LLM) step as an opt-in task |
 | [../DEPLOYMENT.md](../DEPLOYMENT.md) | Production deployment |
 | [../PRODUCTION_PLAN.md](../PRODUCTION_PLAN.md) | Production roadmap |
 | [../k8s/README.md](../k8s/README.md) | Kustomize manifests and overlays |

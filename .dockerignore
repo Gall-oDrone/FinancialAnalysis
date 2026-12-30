@@ -86,3 +86,9 @@ tests/
 tmp/
 temp/
 *.tmp
+
+# Exception: the two collector notebooks are the scraping logic that the scraper image runs
+# headlessly (WebScraping/run_news_collector.py / run_stock_collector.py, i.e. the Airflow
+# scrape tasks). They must be in the image although WebScraping/notebooks/ is excluded above.
+!WebScraping/notebooks/NewsCollector-Staging.ipynb
+!WebScraping/notebooks/StockCollector.ipynb

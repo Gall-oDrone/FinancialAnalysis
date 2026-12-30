@@ -53,6 +53,7 @@ K8S_SECRET_ENV = {
     "AWS_ACCESS_KEY_ID": ("aws-access-key-id", True),
     "AWS_SECRET_ACCESS_KEY": ("aws-secret-access-key", True),
     "OPENAI_API_KEY": ("openai-api-key", True),
+    "ANTHROPIC_API_KEY": ("anthropic-api-key", True),
 }
 
 SCRAPER_SHM_BYTES = 2 * 1024 ** 3

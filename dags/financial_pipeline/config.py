@@ -47,7 +47,7 @@ DOCKER_PASSTHROUGH_ENV = (
     "LLM_PROVIDER",
     "LLM_MODEL",
     "LLM_API_KEY_ENV_VAR",
-    "ENABLE_AGENTIC_TRANSFORM",
+    "LLM_ENABLE_AGENTIC_TRANSFORM",  # the name config.settings reads (was ENABLE_AGENTIC_TRANSFORM)
 )
 
 
@@ -117,6 +117,9 @@ class PipelineSettings:
     mlflow_tracking_uri: Optional[str]
     trades_archive_bucket: Optional[str]
     sentiment_model: Optional[str]
+    # LLM used by the agentic transform (non-secret part; API keys travel as secrets)
+    llm_provider: Optional[str]
+    llm_model: Optional[str]
     # Alerts
     alert_emails: tuple
     retries: int
@@ -152,6 +155,19 @@ class PipelineSettings:
             env["TRADES_ARCHIVE_BUCKET"] = self.trades_archive_bucket
         if self.sentiment_model:
             env["ML_SENTIMENT_MODEL_PATH"] = self.sentiment_model
+        return env
+
+    def llm_env(self) -> Dict[str, str]:
+        """Non-secret LLM settings for the agentic transform task.
+
+        API keys are not here: on Kubernetes they come from the Secret (operators.K8S_SECRET_ENV),
+        on Docker from the worker environment (DOCKER_PASSTHROUGH_ENV).
+        """
+        env: Dict[str, str] = {}
+        if self.llm_provider:
+            env["LLM_PROVIDER"] = self.llm_provider
+        if self.llm_model:
+            env["LLM_MODEL"] = self.llm_model
         return env
 
 
@@ -194,6 +210,8 @@ def load_settings() -> PipelineSettings:
         mlflow_tracking_uri=setting("FA_MLFLOW_TRACKING_URI", os.getenv("MLFLOW_TRACKING_URI")),
         trades_archive_bucket=setting("FA_TRADES_ARCHIVE_BUCKET", os.getenv("TRADES_ARCHIVE_BUCKET")),
         sentiment_model=setting("FA_SENTIMENT_MODEL", os.getenv("ML_SENTIMENT_MODEL_PATH")),
+        llm_provider=setting("FA_LLM_PROVIDER", os.getenv("LLM_PROVIDER")),
+        llm_model=setting("FA_LLM_MODEL", os.getenv("LLM_MODEL")),
         alert_emails=alert_emails,
         retries=setting_int("FA_TASK_RETRIES", 1),
     )

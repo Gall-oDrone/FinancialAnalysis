@@ -27,13 +27,21 @@ DAGS_DIR = REPO_ROOT / "dags"
 EXPECTED_NEWS_TASKS = {"scrape_news", "export_raw_news_to_s3", "transform_news", "export_genai_news"}
 EXPECTED_STOCKS_TASKS = {"scrape_stocks", "export_raw_stocks_to_s3", "transform_stocks"}
 
+PROVIDERS = {
+    "docker": "airflow.providers.docker.operators.docker",
+    "kubernetes": "airflow.providers.cncf.kubernetes.operators.pod",
+}
 
-def _load_dagbag(monkeypatch, runner: str) -> DagBag:
+
+def _load_dagbag(monkeypatch, runner: str, agentic: bool = False) -> DagBag:
     """Parse the DAG folder with a given FA_RUNNER (fresh import each time)."""
     monkeypatch.setenv("FA_RUNNER", runner)
     monkeypatch.setenv("FA_AWS_DEFAULT_BUCKET", "unit-test-bucket")
     monkeypatch.setenv("FA_MLFLOW_TRACKING_URI", "http://mlflow:5000")
     monkeypatch.setenv("FA_TRADES_ARCHIVE_BUCKET", "unit-test-archive")
+    # Pinned as a plain env var (highest precedence in config.setting) so the task graph under
+    # test does not depend on AIRFLOW_VAR_FA_NEWS_ENABLE_AGENTIC of the compose services.
+    monkeypatch.setenv("FA_NEWS_ENABLE_AGENTIC", "true" if agentic else "false")
     # Settings are cached per process; drop cached modules so each runner re-evaluates them.
     for mod in list(sys.modules):
         if mod == "financial_pipeline" or mod.startswith("financial_pipeline."):
@@ -45,12 +53,23 @@ def _load_dagbag(monkeypatch, runner: str) -> DagBag:
 
 @pytest.fixture(params=["docker", "kubernetes"])
 def dagbag(request, monkeypatch) -> DagBag:
-    provider = {
-        "docker": "airflow.providers.docker.operators.docker",
-        "kubernetes": "airflow.providers.cncf.kubernetes.operators.pod",
-    }[request.param]
-    pytest.importorskip(provider)
+    pytest.importorskip(PROVIDERS[request.param])
     return _load_dagbag(monkeypatch, request.param)
+
+
+@pytest.fixture(params=["docker", "kubernetes"])
+def agentic_dagbag(request, monkeypatch) -> DagBag:
+    """DAG folder parsed with the opt-in LLM enrichment task switched on."""
+    pytest.importorskip(PROVIDERS[request.param])
+    monkeypatch.setenv("FA_NEWS_AGENTIC_MAX_ROWS", "50")
+    monkeypatch.setenv("FA_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("FA_LLM_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-unit-test")  # forwarded by the Docker runner
+    return _load_dagbag(monkeypatch, request.param, agentic=True)
+
+
+def _arguments(task):
+    return getattr(task, "arguments", None) or getattr(task, "command", None)
 
 
 def test_no_import_errors(dagbag: DagBag):
@@ -118,3 +137,59 @@ def test_scraper_task_runs_notebook_runner(dagbag: DagBag):
     task = dag.get_task("scrape_stocks")
     args = getattr(task, "arguments", None) or getattr(task, "command", None)
     assert args == ["python", "WebScraping/run_stock_collector.py"]
+
+
+def test_default_schedules(monkeypatch):
+    """News every 6 hours; stocks once a day, late in the UTC day (see stocks_pipeline_dag.py)."""
+    pytest.importorskip(PROVIDERS["docker"])
+    for key in ("FA_NEWS_SCHEDULE", "FA_STOCKS_SCHEDULE", "FA_EVAL_BACKENDS"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(f"AIRFLOW_VAR_{key}", raising=False)
+    bag = _load_dagbag(monkeypatch, "docker")
+    assert bag.import_errors == {}, bag.import_errors
+    assert bag.get_dag("news_pipeline").timetable.summary == "0 */6 * * *"
+    assert bag.get_dag("stocks_pipeline").timetable.summary == "30 23 * * *"
+    eval_args = _arguments(bag.get_dag("news_signal_eval").get_task("evaluate_news_signal"))
+    assert eval_args[eval_args.index("--backends") + 1] == "vader,transformers,llm"
+
+
+def test_agentic_task_is_absent_unless_enabled(dagbag: DagBag):
+    assert "agentic_transform_news" not in dagbag.get_dag("news_pipeline").task_ids
+
+
+def test_agentic_task_graph_and_arguments(agentic_dagbag: DagBag):
+    assert agentic_dagbag.import_errors == {}, agentic_dagbag.import_errors
+    dag = agentic_dagbag.get_dag("news_pipeline")
+    assert set(dag.task_ids) == EXPECTED_NEWS_TASKS | {"agentic_transform_news"}
+    task = dag.get_task("agentic_transform_news")
+    # needs the scraped articles, not the VADER transform: runs next to transform_news
+    assert task.upstream_task_ids == {"export_raw_news_to_s3"}
+    assert task.downstream_task_ids == set()
+    assert dag.get_task("export_raw_news_to_s3").downstream_task_ids == {"transform_news", "agentic_transform_news"}
+
+    args = _arguments(task)
+    assert args[0] == "transform-news-agentic"
+    assert args[args.index("--max-rows") + 1] == "50"
+    assert "--upload-s3" in args
+    assert any("data_interval_end" in a for a in args)
+    if hasattr(task, "cmds"):  # KubernetesPodOperator keeps the image ENTRYPOINT
+        assert not task.cmds
+
+
+def test_agentic_task_gets_llm_settings_and_keys(agentic_dagbag: DagBag):
+    task = agentic_dagbag.get_dag("news_pipeline").get_task("agentic_transform_news")
+    if hasattr(task, "environment"):  # DockerOperator: keys are forwarded from the worker env
+        env = task.environment
+        assert env["OPENAI_API_KEY"] == "sk-unit-test"
+    else:  # KubernetesPodOperator: keys come from the Secret, both optional
+        env = {e.name: e.value for e in task.env_vars if e.value is not None}
+        secrets = {
+            e.name: (e.value_from.secret_key_ref.key, e.value_from.secret_key_ref.optional)
+            for e in task.env_vars
+            if e.value_from is not None and e.value_from.secret_key_ref is not None
+        }
+        assert secrets["OPENAI_API_KEY"] == ("openai-api-key", True)
+        assert secrets["ANTHROPIC_API_KEY"] == ("anthropic-api-key", True)
+    assert env["LLM_PROVIDER"] == "openai"
+    assert env["LLM_MODEL"] == "gpt-4o-mini"
+    assert env["MLFLOW_TRACKING_URI"] == os.environ["FA_MLFLOW_TRACKING_URI"]  # traces land in MLflow

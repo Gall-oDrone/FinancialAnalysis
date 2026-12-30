@@ -54,7 +54,12 @@ x-airflow-common: &airflow-common
     AIRFLOW_VAR_FA_AWS_STOCKS_BUCKET: ${AWS_DEFAULT_STOCKS_BUCKET:-}
     AIRFLOW_VAR_FA_NEWS_TOPICS: ${NEWS_SCRAPE_TOPICS:-crypto}
     AIRFLOW_VAR_FA_NEWS_SCHEDULE: ${FA_NEWS_SCHEDULE:-0 */6 * * *}
-    AIRFLOW_VAR_FA_STOCKS_SCHEDULE: ${FA_STOCKS_SCHEDULE:-0 */4 * * *}
+    # Daily, late in the UTC day: the collector stores the in-progress daily candle and never
+    # updates it afterwards (see dags/stocks_pipeline_dag.py).
+    AIRFLOW_VAR_FA_STOCKS_SCHEDULE: ${FA_STOCKS_SCHEDULE:-30 23 * * *}
+    # Agentic (LLM) news enrichment task of news_pipeline: opt-in, because it spends LLM calls.
+    AIRFLOW_VAR_FA_NEWS_ENABLE_AGENTIC: ${FA_NEWS_ENABLE_AGENTIC:-false}
+    AIRFLOW_VAR_FA_NEWS_AGENTIC_MAX_ROWS: ${FA_NEWS_AGENTIC_MAX_ROWS:-200}
     # MLflow (profile `mlops`); task containers log runs here when the stack is up
     AIRFLOW_VAR_FA_MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
     AIRFLOW_VAR_FA_TRADES_ARCHIVE_BUCKET: ${TRADES_ARCHIVE_BUCKET:-}
@@ -63,6 +68,7 @@ x-airflow-common: &airflow-common
     AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
     AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
     OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     LLM_PROVIDER: ${LLM_PROVIDER:-}
     LLM_MODEL: ${LLM_MODEL:-}
   volumes:
@@ -208,6 +214,9 @@ services:
       TRADES_ARCHIVE_BUCKET: ${TRADES_ARCHIVE_BUCKET:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # LLM used by `transform-news-agentic` (empty model = the provider's default model)
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_MODEL: ${LLM_MODEL:-}
       AGENTOPS_API_KEY: ${AGENTOPS_API_KEY:-}
       HF_TOKEN: ${HF_TOKEN:-}
     volumes:

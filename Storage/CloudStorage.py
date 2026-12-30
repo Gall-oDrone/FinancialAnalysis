@@ -9,8 +9,6 @@ from botocore.exceptions import ClientError, NoCredentialsError
 import json
 from datetime import datetime
 
-from storage.postgres.news_dataframe import normalize_financial_news_datetime_column
-
 
 def _partition_value_provided(value) -> bool:
     if value is None:
@@ -284,6 +282,10 @@ class CloudStorageProvider:
             print(f"Task finished: all files were succesfully uploaded to S3 bucket {bucket_name}")
             
         def upload_dataframe_with_datetime_subfolders(self, dataframe, bucket_name, prefix_path, file_format):
+            # Imported here, not at module level: the scraper image ships Storage/ without src/,
+            # and `import CloudStorage` (StockCollector.ipynb) must still work there.
+            from storage.postgres.news_dataframe import normalize_financial_news_datetime_column
+
             dataframe = normalize_financial_news_datetime_column(dataframe)
             # Iterate through each row of the DataFrame
             for index, row in dataframe.iterrows():

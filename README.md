@@ -124,9 +124,10 @@ See [eks/infrastructure/README.md](eks/infrastructure/README.md) for CloudFormat
 
 The end-to-end pipelines (scrape → raw data to S3 → ETL transforms → GenAI export) are
 orchestrated by two Airflow DAGs in [`dags/`](dags/README.md): `news_pipeline` (every 6h) and
-`stocks_pipeline` (every 4h). Each task runs the existing `scraper` / `etl` images — as pods on
+`stocks_pipeline` (daily at 23:30 UTC). Each task runs the existing `scraper` / `etl` images — as pods on
 EKS (`KubernetesPodOperator`, installed by the Helm values in `k8s/airflow/`) or as containers
-on the local compose stack (`DockerOperator`):
+on the local compose stack (`DockerOperator`). The agentic (LLM) enrichment is an opt-in task
+of `news_pipeline` (`FA_NEWS_ENABLE_AGENTIC=true`):
 
 ```bash
 make airflow-build                      # scraper + etl + airflow images

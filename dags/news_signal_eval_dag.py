@@ -11,6 +11,10 @@ Parquet archive (``s3://FA_TRADES_ARCHIVE_BUCKET/trades_compacted/book=btc_usd``
 One MLflow run per backend lands in experiment ``news-signal-eval`` with Spearman IC, hit rate,
 mean return per sentiment bucket and coverage per horizon, plus the per-article table.
 
+The ``llm`` backend scores what the agentic transform stored (``llm_overall_sentiment`` in
+Postgres ``financial_news_transformed``); it calls no LLM. Without stored scores for the
+window its run only records ``llm_scored = 0``.
+
 Settings (Airflow Variables or env, see dags/financial_pipeline/config.py):
   FA_RUNNER, FA_MLFLOW_TRACKING_URI, FA_TRADES_ARCHIVE_BUCKET (required),
   FA_EVAL_SCHEDULE, FA_EVAL_BACKENDS, FA_EVAL_BOOK, FA_EVAL_HORIZONS, FA_EVAL_LOOKBACK_DAYS
@@ -29,7 +33,7 @@ from financial_pipeline.operators import ROLE_ETL, default_args, make_container_
 settings = load_settings()
 
 SCHEDULE = setting("FA_EVAL_SCHEDULE", "0 3 * * *")
-BACKENDS = setting("FA_EVAL_BACKENDS", "vader,transformers")
+BACKENDS = setting("FA_EVAL_BACKENDS", "vader,transformers,llm")
 BOOK = setting("FA_EVAL_BOOK", "btc_usd")
 HORIZONS = setting("FA_EVAL_HORIZONS", "1h,4h,24h")
 LOOKBACK_DAYS = setting_int("FA_EVAL_LOOKBACK_DAYS", 7)

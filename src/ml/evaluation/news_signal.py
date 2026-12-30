@@ -5,6 +5,9 @@ Data sources
 ------------
 * **News**: the transformed news frame (``sentiment_score`` in [-1, 1], ``sentiment_label``,
   ``datetime`` = publication time). Produced by ``TextTransformationPipeline``.
+* **LLM scores** (backend ``llm``): ``llm_overall_sentiment`` (or another ``llm_*`` score, e.g.
+  ``llm:forward_sentiment``) stored in ``financial_news_transformed`` by the agentic transform
+  (``transform-news-agentic``). They are read from Postgres; the evaluation never calls an LLM.
 * **Prices**: the trading-bot archive written by ``microservices-trading-bot/data-collector``:
   ``s3://<TRADES_ARCHIVE_BUCKET>/trades_compacted/book=btc_usd/year=/month=/day=/*.parquet``
   (columns ``tid, price, amount, maker_side, exchange_ts, received_at``). The 7-day RDS hot
@@ -43,6 +46,15 @@ DEFAULT_ARCHIVE_PREFIX = "trades_compacted"
 DEFAULT_BOOK = "btc_usd"
 DEFAULT_HORIZONS = ("1h", "4h", "24h")
 NEUTRAL_BAND = 0.05  # |score| below this counts as neutral for the hit rate
+
+LLM_BACKEND = "llm"
+DEFAULT_LLM_SCORE_COLUMN = "llm_overall_sentiment"
+# Numeric columns written by the agentic transform (FinancialMetricsTask) that can be scored.
+LLM_SCORE_COLUMNS = (
+    "llm_overall_sentiment", "llm_forward_sentiment", "llm_surprise_score", "llm_risk_score",
+    "llm_uncertainty_score", "llm_impact_strength", "llm_immediacy", "llm_novelty_score",
+    "llm_confidence",
+)
 
 
 # ------------------------------------------------------------------------------------------
@@ -280,14 +292,98 @@ def evaluate_signal(
 # ------------------------------------------------------------------------------------------
 
 def _backend_spec(spec: str) -> tuple[str, Optional[str]]:
-    """'vader' -> ('vader', None); 'transformers:finbert-tone' / 'models:/x@y' -> transformers."""
+    """'vader' -> ('vader', None); 'transformers:finbert-tone' / 'models:/x@y' -> transformers;
+    'llm' / 'llm:forward_sentiment' -> ('llm', None | 'forward_sentiment')."""
     spec = spec.strip()
-    if spec in ("vader", "textblob", "transformers"):
+    if spec in ("vader", "textblob", "transformers", LLM_BACKEND):
         return spec, None
+    if spec.startswith(LLM_BACKEND + ":"):
+        return LLM_BACKEND, spec.split(":", 1)[1].strip() or None
     if spec.startswith("transformers:"):
         return "transformers", spec.split(":", 1)[1]
     # bare model id / alias / MLflow URI -> transformers backend
     return "transformers", spec
+
+
+def llm_score_column(name: Optional[str] = None) -> str:
+    """None / 'forward_sentiment' / 'llm_forward_sentiment' -> a validated ``llm_*`` score column."""
+    if not name or not name.strip():
+        return DEFAULT_LLM_SCORE_COLUMN
+    column = name.strip()
+    if not column.startswith("llm_"):
+        column = f"llm_{column}"
+    if column not in LLM_SCORE_COLUMNS:
+        raise ValueError(f"Unknown LLM score column {name!r}; use one of: {', '.join(LLM_SCORE_COLUMNS)}")
+    return column
+
+
+def _id_key(value) -> str:
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def load_llm_scores(ids: Iterable, column: str = DEFAULT_LLM_SCORE_COLUMN, pg_conn=None) -> pd.DataFrame:
+    """
+    Scores stored by the agentic transform for the given article ids.
+
+    Reads ``financial_news_transformed`` (rows with ``agentic_enabled`` and no ``llm_error``).
+    Returns the columns ``id``, ``<column>`` and ``llm_sentiment_label``.
+    """
+    column = llm_score_column(column)
+    names = ["id", column, "llm_sentiment_label"]
+    wanted = sorted({_id_key(i) for i in ids if i is not None and _id_key(i)})
+    if not wanted:
+        return pd.DataFrame(columns=names)
+
+    from psycopg2 import sql
+    from storage.postgres import PostgresSQL_table_queries as q
+    from storage.postgres.pgConn import PgConn
+
+    table = q.FINANCIAL_NEWS_TRANSFORMED_TABLE_NAME
+    owns_connection = pg_conn is None
+    conn = pg_conn or PgConn(table)
+    try:
+        conn.ensure_connection()
+        statement = sql.SQL(
+            "SELECT {} FROM {} WHERE agentic_enabled AND id = ANY(%s::text[]) "
+            "AND (llm_error IS NULL OR btrim(llm_error) = '')"
+        ).format(sql.SQL(", ").join(map(sql.Identifier, names)), sql.Identifier(table))
+        cursor = conn.connection.cursor()
+        try:
+            cursor.execute(statement, (wanted,))
+            rows = cursor.fetchall()
+        except Exception:
+            conn.connection.rollback()
+            raise
+        finally:
+            cursor.close()
+    finally:
+        if owns_connection:
+            conn.close_connection()
+    return pd.DataFrame(rows, columns=names)
+
+
+def attach_llm_scores(
+    news: pd.DataFrame,
+    scores: Optional[pd.DataFrame],
+    column: str = DEFAULT_LLM_SCORE_COLUMN,
+) -> pd.DataFrame:
+    """
+    The articles of ``news`` that have a stored numeric LLM score, with the score as ``column``
+    and the LLM label as ``sentiment_label``. Articles without a score are dropped, so they do
+    not end up in the neutral bucket of :func:`evaluate_signal`.
+    """
+    base_columns = list(news.columns) if news is not None else []
+    if news is None or news.empty or scores is None or scores.empty or column not in scores.columns:
+        return pd.DataFrame(columns=[*base_columns, column])
+    lookup = scores.assign(_key=scores["id"].map(_id_key)).drop_duplicates("_key", keep="last").set_index("_key")
+    keys = news["id"].map(_id_key)
+    out = news.drop(columns=[c for c in (column, "sentiment_label") if c in news.columns]).copy()
+    out[column] = pd.to_numeric(keys.map(lookup[column]), errors="coerce").to_numpy()
+    if "llm_sentiment_label" in lookup.columns:
+        out["sentiment_label"] = keys.map(lookup["llm_sentiment_label"]).to_numpy()
+    return out.loc[out[column].notna()].reset_index(drop=True)
 
 
 def run_news_signal_evaluation(
@@ -301,6 +397,7 @@ def run_news_signal_evaluation(
     archive_prefix: str = DEFAULT_ARCHIVE_PREFIX,
     news: Optional[pd.DataFrame] = None,
     experiment: str = "news-signal-eval",
+    llm_scores: Optional[pd.DataFrame] = None,
 ) -> Dict[str, SignalEvaluation]:
     """
     Evaluate one or more sentiment backends over the news published in ``[since, until]``.
@@ -308,9 +405,12 @@ def run_news_signal_evaluation(
     Each backend produces one MLflow run (experiment ``news-signal-eval``) with the metrics
     from :func:`evaluate_signal` and the joined per-article table as an artifact. Returns the
     evaluations keyed by backend spec.
+
+    The ``llm`` backend scores what the agentic transform already stored (``llm_scores`` or,
+    when omitted, :func:`load_llm_scores`); articles without a stored score are left out and
+    reported as ``llm_score_coverage``.
     """
     from ml.tracking import tracked_run
-    from transform.news.text_transformers import TextTransformationPipeline
 
     start = pd.to_datetime(since).to_pydatetime()
     end = pd.to_datetime(until).to_pydatetime()
@@ -338,10 +438,33 @@ def run_news_signal_evaluation(
             "backend": backend, "model": model, "articles_in": len(news), "archive_bucket": bucket,
         }
         with tracked_run(f"news-signal-{spec.replace('/', '-').replace(':', '-')}", experiment=experiment, params=params) as run:
-            pipeline = TextTransformationPipeline(sentiment_backend=backend, sentiment_model=model, extract_tickers=False)
-            run.log_params({"model_uri": pipeline.sentiment_model_uri})
-            transformed = pipeline.transform(news)
-            evaluation = evaluate_signal(transformed, bars, horizons=horizons)
+            if backend == LLM_BACKEND:
+                column = llm_score_column(model)
+                stored = llm_scores
+                if stored is None:
+                    try:
+                        stored = load_llm_scores(news["id"], column)
+                    except Exception as exc:
+                        logger.warning("[%s] could not read stored LLM scores: %s", spec, exc)
+                        stored = pd.DataFrame()
+                scored = attach_llm_scores(news, stored, column)
+                run.log_params({"model_uri": f"financial_news_transformed.{column}", "score_column": column})
+                run.log_metrics({"llm_scored": len(scored), "llm_score_coverage": len(scored) / len(news)})
+                if scored.empty:
+                    logger.warning(
+                        "[%s] none of the %d articles in %s..%s has a stored LLM score; "
+                        "run transform-news-agentic for that window first", spec, len(news), since, until,
+                    )
+                    results[spec] = SignalEvaluation(articles=0, priced=0)
+                    continue
+                evaluation = evaluate_signal(scored, bars, horizons=horizons, score_col=column)
+            else:
+                from transform.news.text_transformers import TextTransformationPipeline
+
+                pipeline = TextTransformationPipeline(sentiment_backend=backend, sentiment_model=model, extract_tickers=False)
+                run.log_params({"model_uri": pipeline.sentiment_model_uri})
+                transformed = pipeline.transform(news)
+                evaluation = evaluate_signal(transformed, bars, horizons=horizons)
             run.log_metrics(evaluation.as_metrics())
             if evaluation.table is not None:
                 run.log_dataframe(evaluation.table, "news_forward_returns.csv")
